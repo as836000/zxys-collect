@@ -1,0 +1,179 @@
+// 本地冒烟测试（虚构数据）：先起假上游和本地 Worker，应用迁移，.dev.vars 设 ADMIN_TOKEN + ALLOW_LOCAL_UPSTREAM=1。
+// 运行：node test/smoke.mjs   环境变量：SMOKE_BASE（默认 http://127.0.0.1:8787）、SMOKE_TOKEN（必填，与本地 .dev.vars 的 ADMIN_TOKEN 一致；无硬编码默认口令）
+import { readFileSync } from "node:fs";
+
+const BASE = process.env.SMOKE_BASE || "http://127.0.0.1:8787";
+const TOKEN = process.env.SMOKE_TOKEN || "";
+if (!TOKEN) { console.error("缺少 SMOKE_TOKEN：请设为与本地 .dev.vars 的 ADMIN_TOKEN 一致的值后再跑。"); process.exit(2); }
+let passed = 0, failed = 0;
+function check(name, cond, extra = "") {
+  if (cond) { passed++; console.log("PASS " + name); }
+  else { failed++; console.log("FAIL " + name + (extra ? " :: " + extra : "")); }
+}
+async function req(method, path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (opts.auth === "bearer") headers["Authorization"] = "Bearer " + (opts.token || TOKEN);
+  if (opts.cookie) headers["Cookie"] = opts.cookie;
+  const res = await fetch(BASE + path, { method, headers, body: opts.body, redirect: "manual" });
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  return { status: res.status, data, text, headers: res.headers };
+}
+let TK = "";
+function cmsPath(p) { return p + (p.includes("?") ? "&" : "?") + "tk=" + encodeURIComponent(TK); }
+
+// 健康检查（公开，只回状态）
+const health = await req("GET", "/health");
+check("health ok + db", health.status === 200 && health.data.ok === true && health.data.db === true, JSON.stringify(health.data));
+
+// 全站锁：未登录看不到前台
+const locked = await req("GET", "/");
+check("front without login -> 302 /login", locked.status === 302 && (locked.headers.get("location") || "").startsWith("/login"), "got " + locked.status + " " + locked.headers.get("location"));
+const loginPage = await req("GET", "/login");
+check("login page markers", loginPage.status === 200 && loginPage.text.includes('id="token"') && loginPage.text.includes("noindex"), "got " + loginPage.status);
+
+// 登录：错口令 401，对口令发 HttpOnly Cookie
+const badLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: "wrong-token" }) });
+check("login wrong -> 401", badLogin.status === 401, "got " + badLogin.status);
+const goodLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: TOKEN }) });
+const setCookies = typeof goodLogin.headers.getSetCookie === "function" ? goodLogin.headers.getSetCookie() : [goodLogin.headers.get("set-cookie") || ""];
+const sessionCookie = (setCookies.find((c) => c.startsWith("zxys_session=")) || "").split(";")[0];
+check("login ok -> HttpOnly session cookie", goodLogin.status === 200 && sessionCookie.startsWith("zxys_session=") && setCookies.join(" ").includes("HttpOnly"), "got " + goodLogin.status);
+
+// 管理鉴权：无凭据 401，Bearer 与 Cookie 均可
+const noTok = await req("GET", "/api/admin/stats");
+check("admin without auth -> 401", noTok.status === 401, "got " + noTok.status);
+const bearerStatsPre = await req("GET", "/api/admin/stats", { auth: "bearer" });
+check("admin Bearer ok", bearerStatsPre.status === 200, "got " + bearerStatsPre.status);
+const cookieStatsPre = await req("GET", "/api/admin/stats", { cookie: sessionCookie });
+check("admin Cookie ok", cookieStatsPre.status === 200, "got " + cookieStatsPre.status);
+
+// CSV 导入（虚构 fixture）：清洗/去重/跳过/分类 + 权利确认留痕
+const csvText = readFileSync(new URL("./fixtures/sample-sources.csv", import.meta.url), "utf8");
+const imp = await req("POST", "/api/admin/import-csv", { auth: "bearer", body: csvText, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+check("csv import imported=3", imp.data.imported === 3, JSON.stringify(imp.data));
+check("csv import duplicates=1", imp.data.duplicates === 1, JSON.stringify(imp.data));
+check("csv import skipped=1 seq4", imp.data.skipped_count === 1 && imp.data.skipped[0].seq === "4", JSON.stringify(imp.data.skipped));
+check("csv by_kind 各1", imp.data.by_kind && imp.data.by_kind.maccms === 1 && imp.data.by_kind["maccms-variant"] === 1 && imp.data.by_kind.unsupported === 1, JSON.stringify(imp.data.by_kind));
+check("csv rights留痕", !!imp.data.rights_confirmed_at, JSON.stringify(imp.data.rights_confirmed_at));
+const imp2 = await req("POST", "/api/admin/import-csv", { auth: "bearer", body: csvText, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+check("csv re-import imported=0 duplicates=4", imp2.data.imported === 0 && imp2.data.duplicates === 4, JSON.stringify(imp2.data));
+
+const sourcesRes = await req("GET", "/api/admin/sources", { auth: "bearer" });
+const sources = sourcesRes.data.sources || [];
+const std = sources.find((s) => s.kind === "maccms");
+const variant = sources.find((s) => s.kind === "maccms-variant");
+const unsupported = sources.find((s) => s.kind === "unsupported");
+check("sources created (3 kinds)", !!(std && variant && unsupported), JSON.stringify(sources.map((s) => s.kind)));
+check("cleaned urls no bracket tail", sources.every((s) => !s.api_url.includes("(") && !s.api_url.includes("（")), sources.map((s) => s.api_url).join(" "));
+check("sources rights_confirmed_at present", sources.every((s) => !!s.rights_confirmed_at), JSON.stringify(sources.map((s) => s.rights_confirmed_at)));
+
+// 订阅令牌：未确认重置被拒；确认后明文只回一次；无/错 tk 均 401，对 tk 可读
+const rotNo = await req("POST", "/api/admin/subscription/rotate", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+check("rotate without confirm -> 400", rotNo.status === 400, "got " + rotNo.status);
+const rot = await req("POST", "/api/admin/subscription/rotate", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: true }) });
+TK = rot.data.token_once || "";
+check("rotate ok returns token_once once", rot.status === 200 && TK.length >= 32 && (rot.data.import_url || "").includes("tk=" + TK), JSON.stringify(rot.data).slice(0, 160));
+const subStatus = await req("GET", "/api/admin/subscription", { auth: "bearer" });
+check("subscription status configured, no plaintext echo", subStatus.data.configured === true && !JSON.stringify(subStatus.data).includes(TK), JSON.stringify(subStatus.data));
+const cmsNoTk = await req("GET", "/api.php/provide/vod/?ac=videolist");
+check("cms without tk -> 401", cmsNoTk.status === 401, "got " + cmsNoTk.status);
+const cmsBadTk = await req("GET", "/api.php/provide/vod/?ac=videolist&tk=deadbeef");
+check("cms wrong tk -> 401", cmsBadTk.status === 401, "got " + cmsBadTk.status);
+
+// 同步：标准 + 变体各 2 页
+const syncAll = await req("POST", "/api/admin/sync-all?wait=1&pages=2", { auth: "bearer" });
+check("sync-all ok 2 sources", syncAll.data.results && syncAll.data.results.length === 2 && syncAll.data.results.every((r) => r.status === "ok"), JSON.stringify(syncAll.data));
+let stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
+check("stats items=6 after sync-all", stats.items === 6, JSON.stringify(stats));
+
+const syncStd = await req("POST", "/api/admin/sources/" + std.id + "/sync?wait=1&pages=3", { auth: "bearer" });
+check("std sync pg3 fetched=2 wraps to 1", syncStd.data.result.fetched === 2 && syncStd.data.result.next_page === 1, JSON.stringify(syncStd.data.result));
+stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
+check("stats items=8 after pg3", stats.items === 8, JSON.stringify(stats));
+
+await req("POST", "/api/admin/sources/" + std.id + "/sync?wait=1&pages=2", { auth: "bearer" });
+stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
+check("re-sync dedupe items still 8", stats.items === 8, JSON.stringify(stats));
+const detail101 = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(std.id + ":101")));
+const d0 = (detail101.data.list || [])[0] || {};
+check("detail 101 updated remarks", d0.vod_remarks === "更新HD", JSON.stringify(d0.vod_remarks));
+check("detail play fields ($/#)", (d0.vod_play_from || "") === "测试线路" && (d0.vod_play_url || "").includes("第1集$") && (d0.vod_play_url || "").includes("#第2集$"), JSON.stringify(d0.vod_play_url));
+check("detail actor/director/content", !!d0.vod_actor && !!d0.vod_director && !!d0.vod_content, JSON.stringify(Object.keys(d0)));
+const detailCookie = await req("GET", "/api.php/provide/vod/?ac=videolist&limit=1", { cookie: sessionCookie });
+check("cms via web cookie also ok", detailCookie.status === 200 && detailCookie.data.code === 1, "got " + detailCookie.status);
+
+const beforeItems = stats.items;
+const syncBad = await req("POST", "/api/admin/sources/" + unsupported.id + "/sync?wait=1&pages=1", { auth: "bearer" });
+check("unsupported sync error fetched=0", syncBad.data.result.status === "error" && syncBad.data.result.fetched === 0, JSON.stringify(syncBad.data.result));
+stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
+check("unsupported added no items", stats.items === beforeItems, JSON.stringify(stats));
+
+// 输出接口（带 tk）
+const list1 = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&pg=1&limit=2"));
+check("videolist shape total=8 pagecount=4", list1.data.code === 1 && list1.data.list.length === 2 && list1.data.total === 8 && list1.data.pagecount === 4, JSON.stringify(list1.data).slice(0, 200));
+check("videolist composite vod_id", list1.data.list.every((x) => /^\d+:/.test(x.vod_id) && x.vod_name && "vod_pic" in x), JSON.stringify(list1.data.list[0]));
+const search = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测试片目104")));
+check("search total=1", search.data.total === 1, JSON.stringify(search.data.total));
+const byType = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&t=1"));
+check("filter t=1 total=5", byType.data.total === 5, JSON.stringify(byType.data.total));
+const byYear = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&year=2026"));
+check("filter year=2026 total=8", byYear.data.total === 8, JSON.stringify(byYear.data.total));
+const cls = await req("GET", cmsPath("/api.php/provide/vod/?ac=list"));
+check("ac=list class+list type_pid=0", Array.isArray(cls.data.class) && cls.data.class.length === 2 && cls.data.class.every((c) => c.type_pid === 0) && Array.isArray(cls.data.list), JSON.stringify(cls.data.class));
+const notFound = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=999999"));
+check("detail not found code=0", notFound.data.code === 0 && Array.isArray(notFound.data.list) && notFound.data.list.length === 0, JSON.stringify(notFound.data));
+
+// 权利确认闸门 + SSRF 闸门（建源阶段拦截）
+const noRights = await req("POST", "/api/admin/sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "未确认源", api_url: "http://127.0.0.1:8788/generic-list.json", kind: "generic" }) });
+check("create without rights_confirmed -> 400", noRights.status === 400, "got " + noRights.status);
+for (const badUrl of ["http://10.0.0.1/api.php/provide/vod/", "http://192.168.1.1/x", "http://169.254.169.254/latest/", "ftp://example.com/x"]) {
+  const r = await req("POST", "/api/admin/sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "坏源", api_url: badUrl, kind: "generic", rights_confirmed: true }) });
+  check("SSRF block create " + badUrl + " -> 400", r.status === 400, "got " + r.status);
+}
+const badSrc = await req("POST", "/api/admin/sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "x", api_url: "not-a-url", rights_confirmed: true }) });
+check("invalid api_url -> 400", badSrc.status === 400, "got " + badSrc.status);
+
+// 重定向到内网：建源允许（环回测试址），同步时每跳重验必须拦截且零入库
+const redir = await req("POST", "/api/admin/sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "重定向坏源", api_url: "http://127.0.0.1:8788/redir-private", kind: "generic", rights_confirmed: true }) });
+const redirId = redir.data.source && redir.data.source.id;
+check("redirect source created (local test)", redir.status === 201 && !!redirId, JSON.stringify(redir.data));
+if (redirId) {
+  const rs = await req("POST", "/api/admin/sources/" + redirId + "/sync?wait=1&pages=1", { auth: "bearer" });
+  check("redirect-to-private blocked on sync", rs.data.result && rs.data.result.status === "error" && rs.data.result.fetched === 0 && (rs.data.result.error || "").includes("SSRF"), JSON.stringify(rs.data.result));
+  await req("DELETE", "/api/admin/sources/" + redirId, { auth: "bearer" });
+}
+
+// 通用 JSON 源：建源（带权利确认）-> 同步 -> 删除
+const created = await req("POST", "/api/admin/sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "示例通用源", api_url: "http://127.0.0.1:8788/generic-list.json", kind: "generic", rights_confirmed: true }) });
+const gid = created.data.source && created.data.source.id;
+check("generic source created with rights", created.status === 201 && !!gid && !!created.data.source.rights_confirmed_at, JSON.stringify(created.data));
+if (gid) {
+  await req("POST", "/api/admin/sources/" + gid + "/sync?wait=1&pages=1", { auth: "bearer" });
+  stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
+  check("generic sync items=10", stats.items === 10, JSON.stringify(stats));
+  await req("DELETE", "/api/admin/sources/" + gid, { auth: "bearer" });
+  stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
+  check("delete removes items (8)", stats.items === 8, JSON.stringify(stats));
+}
+
+// 订阅重置：旧 tk 立即失效
+const rot2 = await req("POST", "/api/admin/subscription/rotate", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: true }) });
+const oldTk = TK;
+TK = rot2.data.token_once || "";
+const oldCheck = await req("GET", "/api.php/provide/vod/?ac=videolist&tk=" + encodeURIComponent(oldTk));
+check("old tk invalid after rotate -> 401", oldCheck.status === 401, "got " + oldCheck.status);
+const newCheck = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&limit=1"));
+check("new tk ok after rotate", newCheck.status === 200 && newCheck.data.code === 1, "got " + newCheck.status);
+
+// 页面（带 Cookie）
+const front = await req("GET", "/", { cookie: sessionCookie });
+check("front page markers (亮色版)", front.status === 200 && front.text.includes('id="grid"') && front.text.includes('id="kw"') && front.text.includes("noindex"), "got " + front.status);
+const adminPage = await req("GET", "/admin", { cookie: sessionCookie });
+check("admin page markers (订阅+CSV)", adminPage.status === 200 && adminPage.text.includes('id="importCsv"') && adminPage.text.includes('id="csvText"') && adminPage.text.includes('id="subRotate"') && adminPage.text.includes('id="rightsConfirm"'), "got " + adminPage.status);
+const robots = await req("GET", "/robots.txt");
+check("robots disallow", robots.status === 200 && robots.text.includes("Disallow: /"), robots.text.slice(0, 60));
+
+console.log("SMOKE_RESULT passed=" + passed + " failed=" + failed);
+process.exit(failed ? 1 : 0);

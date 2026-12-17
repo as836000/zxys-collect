@@ -1,0 +1,1316 @@
+// zxys-collect —— Cloudflare Worker + D1 个人影视目录采集站
+// 只采集管理员自行配置且有权使用的接口返回的元数据与地址字段，不下载、不托管、不代理任何视频文件，不绕过登录/付费/DRM。
+// 全站个人自用：网页登录（ADMIN_TOKEN secret -> HttpOnly 会话 Cookie）+ 壳接口个人订阅令牌（哈希存 D1），不公开收录。
+// 输出与 zxys-multiplatform 播放壳的 MacCMS provide 契约对齐（见 README「格式对齐」）。
+//
+// 路由：
+//   GET  /login                     登录页（所有人的第一屏）
+//   POST /api/auth/login            口令登录（限流），成功发 HttpOnly 会话 Cookie
+//   POST /api/auth/logout           退出登录
+//   GET  /                          前台目录（登录后，手机优先）
+//   GET  /admin                     后台（登录后）：概览/源管理/CSV导入/同步/我的订阅/直播预留/设置
+//   GET  /health                    健康检查（只回状态，不含数据）
+//   GET  /robots.txt                Disallow: /（配合 noindex 头）
+//   GET  /api.php/provide/vod/?ac=  壳输出（订阅令牌 tk 或网页登录会话二选一）
+//   /api/vod、/api/catalog、任何带 ac 参数的路径走同一套输出
+//   /api/admin/*                    管理 API（会话 Cookie 或 Bearer ADMIN_TOKEN）
+
+// ---- 站点常量（交付默认项，改名只改这里）----
+const SITE_NAME = "个人影视目录";
+// 权利方投诉/下架联系邮箱：部署前填真实邮箱（留空时页面显示占位提示，不编造地址）
+const COMPLAINT_EMAIL = "";
+const SESSION_TTL_SECONDS = 7 * 24 * 3600;
+const UPSTREAM_UA = "zxys-collect/0.1 (metadata-only catalog sync)";
+const MAX_UPSTREAM_BYTES = 2 * 1024 * 1024;
+const CRON_BATCH_SOURCES = 10;
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store" },
+  });
+}
+function html(body, status = 200) {
+  return new Response(body, {
+    status,
+    headers: { "Content-Type": "text/html; charset=utf-8", "X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store" },
+  });
+}
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+function clampInt(v, dflt, min, max) {
+  const n = parseInt(v, 10);
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(max, Math.max(min, n));
+}
+function str(v) { return v === null || v === undefined ? "" : String(v); }
+async function readJsonBody(req) {
+  try { const t = await req.text(); return t ? JSON.parse(t) : {}; } catch { return {}; }
+}
+function requireDb(env) {
+  if (!env || !env.DB) throw new Error("D1 未绑定：请按 README 给 Worker 绑定数据库 DB");
+}
+function timingSafeEqual(a, b) {
+  const sa = String(a || ""), sb = String(b || "");
+  if (sa.length !== sb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  return diff === 0;
+}
+async function sha256hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(text)));
+  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function hmacHex(keyText, msg) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(keyText)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(String(msg)));
+  return Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function randomToken() {
+  const b = new Uint8Array(32);
+  crypto.getRandomValues(b);
+  return Array.from(b).map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+function clientIp(req) {
+  const cf = req.headers.get("CF-Connecting-IP");
+  if (cf) return cf.trim();
+  const xff = req.headers.get("X-Forwarded-For") || "";
+  return (xff.split(",")[0] || "unknown").trim() || "unknown";
+}
+function parseCookies(req) {
+  const out = {};
+  const h = req.headers.get("Cookie") || "";
+  for (const part of h.split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+
+// ---------- 会话（HttpOnly Cookie，HMAC 签名，口令本身不进浏览器）----------
+async function makeSessionCookie(env) {
+  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
+  const sig = await hmacHex(env.ADMIN_TOKEN, String(exp));
+  return "zxys_session=" + exp + "." + sig + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + SESSION_TTL_SECONDS + "; Secure";
+}
+async function hasValidSession(env, req) {
+  if (!env || !env.ADMIN_TOKEN) return false;
+  const raw = parseCookies(req)["zxys_session"] || "";
+  const dot = raw.indexOf(".");
+  if (dot <= 0) return false;
+  const exp = raw.slice(0, dot), sig = raw.slice(dot + 1);
+  if (!/^\d+$/.test(exp) || parseInt(exp, 10) < Math.floor(Date.now() / 1000)) return false;
+  const expect = await hmacHex(env.ADMIN_TOKEN, exp);
+  return timingSafeEqual(sig, expect);
+}
+function bearerOk(env, req) {
+  const expected = env && env.ADMIN_TOKEN ? String(env.ADMIN_TOKEN) : "";
+  if (!expected) return false;
+  let token = "";
+  const auth = req.headers.get("Authorization") || "";
+  if (/^Bearer\s+/i.test(auth)) token = auth.replace(/^Bearer\s+/i, "").trim();
+  if (!token) token = (req.headers.get("x-admin-token") || "").trim();
+  return !!token && timingSafeEqual(token, expected);
+}
+async function adminAuth(env, req) {
+  const expected = env && env.ADMIN_TOKEN ? String(env.ADMIN_TOKEN) : "";
+  if (!expected) return { ok: false, status: 503, msg: "ADMIN_TOKEN 未配置：请先在 Cloudflare Worker 设置里加 secret（见 README）" };
+  if (bearerOk(env, req)) return { ok: true, via: "bearer" };
+  if (await hasValidSession(env, req)) return { ok: true, via: "cookie" };
+  return { ok: false, status: 401, msg: "未登录或口令不对" };
+}
+
+// 登录限流：D1 记录失败时间，5 分钟内失败 >=5 次拒绝（叠加 CF 侧规则更稳，见 README）
+async function loginRateLimited(env, ip) {
+  try {
+    const since = Math.floor(Date.now() / 1000) - 300;
+    const row = await env.DB.prepare("SELECT COUNT(*) AS c FROM login_attempts WHERE ip=? AND ts>?").bind(ip, since).first();
+    return row && row.c >= 5;
+  } catch { return false; }
+}
+async function loginRecordFail(env, ip) {
+  try { await env.DB.prepare("INSERT INTO login_attempts (ip, ts) VALUES (?, ?)").bind(ip, Math.floor(Date.now() / 1000)).run(); } catch {}
+}
+async function loginClearFails(env, ip) {
+  try { await env.DB.prepare("DELETE FROM login_attempts WHERE ip=?").bind(ip).run(); } catch {}
+}
+
+// ---------- 个人订阅令牌（壳接口用）：明文只在生成时回一次，库里只存 SHA-256 哈希 ----------
+async function getSubRecord(env) {
+  try {
+    const row = await env.DB.prepare("SELECT value, updated_at FROM settings WHERE key='sub_token_hash'").first();
+    return row || null;
+  } catch { return null; }
+}
+async function setSubHash(env, hash) {
+  await env.DB.prepare(
+    "INSERT INTO settings (key, value, updated_at) VALUES ('sub_token_hash', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')"
+  ).bind(hash).run();
+}
+async function cmsAuth(env, req, url) {
+  if (await hasValidSession(env, req)) return { ok: true, via: "cookie" };
+  const tk = (url.searchParams.get("tk") || url.searchParams.get("token") || "").trim();
+  if (!tk) return { ok: false, status: 401, msg: "未授权：请在导入地址后带个人订阅令牌 ?tk=…（后台「我的订阅」里生成）" };
+  const rec = await getSubRecord(env);
+  if (!rec || !rec.value) return { ok: false, status: 401, msg: "未授权：本站尚未生成订阅令牌，请先登录后台生成" };
+  const h = await sha256hex(tk);
+  if (!timingSafeEqual(h, rec.value)) return { ok: false, status: 401, msg: "未授权：订阅令牌不对（可能已被重置，去后台「我的订阅」复制新地址）" };
+  return { ok: true, via: "token" };
+}
+
+// ---------- 输出：与壳的 MacCMS 契约对齐（核对对象 VodClient.kt @9aedcfe，见 README 对照表）----------
+function compositeId(row) { return row.source_id + ":" + row.source_vod_id; }
+function toVod(row, detail) {
+  const out = {
+    vod_id: compositeId(row),
+    vod_name: row.title || "",
+    vod_sub: row.sub_title || "",
+    type_id: row.type_id || row.type_name || "",
+    type_name: row.type_name || row.type_id || "",
+    vod_pic: row.pic || "",
+    vod_remarks: row.remarks || "",
+    vod_year: row.year || "",
+    vod_area: row.area || "",
+    vod_lang: row.lang || "",
+    vod_time: row.source_time || "",
+  };
+  if (detail) {
+    out.vod_actor = row.actor || "";
+    out.vod_director = row.director || "";
+    out.vod_content = row.content || "";
+    out.vod_play_from = row.play_from || "";
+    out.vod_play_url = row.play_url || "";
+    out.vod_down_from = row.down_from || "";
+    out.vod_down_url = row.down_url || "";
+  }
+  return out;
+}
+function buildWhere(sp) {
+  const conds = [], binds = [];
+  const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
+  if (wd) {
+    conds.push("(title LIKE ? OR sub_title LIKE ? OR actor LIKE ? OR director LIKE ?)");
+    const like = "%" + wd + "%";
+    binds.push(like, like, like, like);
+  }
+  const t = (sp.get("t") || sp.get("type") || "").trim();
+  if (t) { conds.push("(type_id = ? OR type_name = ?)"); binds.push(t, t); }
+  const year = (sp.get("year") || "").trim();
+  if (year) { conds.push("year = ?"); binds.push(year); }
+  const area = (sp.get("area") || "").trim();
+  if (area) { conds.push("area = ?"); binds.push(area); }
+  const lang = (sp.get("lang") || "").trim();
+  if (lang) { conds.push("lang = ?"); binds.push(lang); }
+  const sid = clampInt(sp.get("source_id") || sp.get("source"), 0, 0, 2147483647);
+  if (sid > 0) { conds.push("source_id = ?"); binds.push(sid); }
+  return { where: conds.length ? " WHERE " + conds.join(" AND ") : "", binds };
+}
+async function queryList(env, sp) {
+  requireDb(env);
+  const limit = clampInt(sp.get("limit"), 20, 1, 50);
+  const page = clampInt(sp.get("pg") || sp.get("page"), 1, 1, 100000);
+  const { where, binds } = buildWhere(sp);
+  const totalRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items" + where).bind(...binds).first();
+  const total = totalRow && totalRow.c ? totalRow.c : 0;
+  const pagecount = limit ? Math.ceil(total / limit) : 0;
+  const rowsRes = await env.DB.prepare(
+    "SELECT * FROM items" + where + " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+  ).bind(...binds, limit, (page - 1) * limit).all();
+  return { page, pagecount, limit, total, rows: rowsRes.results || [] };
+}
+async function queryClasses(env) {
+  requireDb(env);
+  const res = await env.DB.prepare(
+    "SELECT DISTINCT type_id, type_name FROM items WHERE type_name <> '' OR type_id <> '' ORDER BY type_name, type_id"
+  ).all();
+  const seen = new Set(), cls = [];
+  for (const r of res.results || []) {
+    const name = r.type_name || r.type_id || "";
+    const id = r.type_id || r.type_name || "";
+    const key = id + "|" + name;
+    if (!name || seen.has(key)) continue;
+    seen.add(key);
+    cls.push({ type_id: id, type_name: name, type_pid: 0 });
+  }
+  return cls;
+}
+async function queryDetail(env, idsParam) {
+  requireDb(env);
+  const ids = str(idsParam).split(",").map((s) => s.trim()).filter(Boolean);
+  const found = [];
+  for (const id of ids) {
+    let row = null;
+    const idx = id.indexOf(":");
+    const head = idx > 0 ? id.slice(0, idx) : "";
+    if (idx > 0 && /^\d+$/.test(head)) {
+      row = await env.DB.prepare("SELECT * FROM items WHERE source_id = ? AND source_vod_id = ?").bind(parseInt(head, 10), id.slice(idx + 1)).first();
+    }
+    if (!row) {
+      row = await env.DB.prepare("SELECT * FROM items WHERE source_vod_id = ? ORDER BY updated_at DESC LIMIT 1").bind(id).first();
+    }
+    if (row) found.push(row);
+  }
+  return found;
+}
+async function handleCms(env, url) {
+  const sp = url.searchParams;
+  const ac = (sp.get("ac") || "videolist").toLowerCase();
+  if (ac === "detail") {
+    const rows = await queryDetail(env, sp.get("ids") || sp.get("id") || "");
+    if (!rows.length) return json({ code: 0, msg: "未找到", list: [] });
+    return json({ code: 1, msg: "", list: rows.map((r) => toVod(r, true)) });
+  }
+  if (ac === "list") {
+    const cls = await queryClasses(env);
+    const q = await queryList(env, sp);
+    return json({ code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, class: cls, list: q.rows.map((r) => toVod(r, false)) });
+  }
+  const q = await queryList(env, sp);
+  return json({ code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, list: q.rows.map((r) => toVod(r, false)) });
+}
+
+// ---------- 采集 SSRF/allowlist 防护：只拉管理员在后台配置过的源，访客无任何输入口 ----------
+// 规则：仅 http/https、无账号密码、主机名不得为环回/内网/链路本地/保留地址字面量、.local/localhost 拦截；
+// 重定向手动跟随且每跳重验；响应体大小上限。DNS 名无法在本层解析核验（Worker 无预解析 API），
+// 残余 DNS 重绑风险靠「仅管理员可配置」收口，README 写明。本地测试可用 ALLOW_LOCAL_UPSTREAM=1 放行环回（生产禁止设置）。
+function isLoopbackHost(host) {
+  const h = String(host || "").toLowerCase();
+  return h === "localhost" || h === "::1" || h === "[::1]" || /^127\./.test(h);
+}
+function isPrivateIpLiteral(host) {
+  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "::1" || h === "::" || h.startsWith("fe80:") || h.startsWith("fc") && h.includes(":") && /^f[cd][0-9a-f]{2}:/.test(h)) return true;
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const a = +m[1], b = +m[2];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 192 && b === 0) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
+  return false;
+}
+function validateUpstreamUrl(urlStr, env) {
+  let u = null;
+  try { u = new URL(String(urlStr || "")); } catch { return "地址不是合法 URL"; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return "只支持 http/https 地址";
+  if (u.username || u.password) return "地址不能带账号密码";
+  const host = u.hostname.toLowerCase();
+  if (!host) return "地址缺少主机名";
+  const allowLocal = env && env.ALLOW_LOCAL_UPSTREAM === "1";
+  if (host === "localhost" || host.endsWith(".local")) {
+    if (!(allowLocal && isLoopbackHost(host))) return "已拦截本地主机名（仅管理员配置的公网源可采集）";
+    return null;
+  }
+  if (isPrivateIpLiteral(host)) {
+    if (!(allowLocal && isLoopbackHost(host))) return "已拦截内网/环回/保留地址（SSRF 防护）";
+  }
+  return null;
+}
+async function fetchUpstreamJson(urlStr, env) {
+  let current = String(urlStr);
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      for (let hop = 0; hop <= 3; hop++) {
+        const bad = validateUpstreamUrl(current, env);
+        if (bad) throw new Error("SSRF 防护拦截：" + bad + "（" + current.slice(0, 120) + "）");
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 12000);
+        let res;
+        try {
+          res = await fetch(current, { method: "GET", redirect: "manual", signal: ctrl.signal, headers: { "User-Agent": UPSTREAM_UA, "Accept": "application/json" } });
+        } finally { clearTimeout(timer); }
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get("Location");
+          if (!loc) throw new Error("上游 HTTP " + res.status + "（无重定向目标）");
+          current = new URL(loc, current).toString();
+          continue;
+        }
+        if (!res.ok) throw new Error("上游 HTTP " + res.status);
+        const clen = parseInt(res.headers.get("Content-Length") || "", 10);
+        if (Number.isFinite(clen) && clen > MAX_UPSTREAM_BYTES) throw new Error("上游响应过大，已拦截（>" + MAX_UPSTREAM_BYTES + " 字节）");
+        if (!res.body) return JSON.parse(await res.text());
+        const reader = res.body.getReader();
+        const chunks = [];
+        let total = 0;
+        for (;;) {
+          const part = await reader.read();
+          if (part.done) break;
+          total += part.value.length;
+          if (total > MAX_UPSTREAM_BYTES) { try { await reader.cancel(); } catch {} throw new Error("上游响应过大，已拦截（>" + MAX_UPSTREAM_BYTES + " 字节）"); }
+          chunks.push(part.value);
+        }
+        const buf = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { buf.set(c, off); off += c.length; }
+        return JSON.parse(new TextDecoder().decode(buf));
+      }
+      throw new Error("重定向次数过多");
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 2) await sleep(600);
+    }
+  }
+  throw lastErr || new Error("上游请求失败");
+}
+
+// ---------- 采集同步：标准 MacCMS 默认适配 + 变体兼容 + 通用兜底；unsupported/live 不请求 ----------
+function pick(obj, keys) {
+  for (const k of keys) if (obj[k] !== null && obj[k] !== undefined && obj[k] !== "") return obj[k];
+  return "";
+}
+function normalizeItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const sid = pick(raw, ["vod_id", "id", "vid"]);
+  if (sid === "") return null;
+  const typeName = str(pick(raw, ["type_name", "typeName", "category", "class_name"]));
+  const typeIdRaw = pick(raw, ["type_id", "typeId", "tid", "class_id"]);
+  const typeId = typeIdRaw === "" ? typeName : str(typeIdRaw);
+  const pic = str(pick(raw, ["vod_pic", "vod_pic_thumb", "vod_pic_original", "vod_pic_slide", "pic", "poster", "cover", "image"]));
+  return {
+    source_vod_id: String(sid),
+    title: str(pick(raw, ["vod_name", "name", "title"])),
+    sub_title: str(pick(raw, ["vod_sub", "sub", "subtitle"])),
+    type_id: typeId,
+    type_name: typeName || typeId,
+    year: str(pick(raw, ["vod_year", "year"])),
+    area: str(pick(raw, ["vod_area", "area"])),
+    lang: str(pick(raw, ["vod_lang", "lang", "language"])),
+    pic,
+    remarks: str(pick(raw, ["vod_remarks", "remarks", "note"])),
+    content: str(pick(raw, ["vod_content", "content", "desc", "description"])).slice(0, 5000),
+    actor: str(pick(raw, ["vod_actor", "actor"])),
+    director: str(pick(raw, ["vod_director", "director"])),
+    play_from: str(pick(raw, ["vod_play_from", "play_from"])),
+    play_url: str(pick(raw, ["vod_play_url", "play_url"])),
+    down_from: str(pick(raw, ["vod_down_from", "down_from"])),
+    down_url: str(pick(raw, ["vod_down_url", "down_url"])),
+    source_time: str(pick(raw, ["vod_time", "update_time", "time", "updated_at"])),
+    raw_json: JSON.stringify(raw).slice(0, 12000),
+  };
+}
+function extractList(data) {
+  if (Array.isArray(data)) return data;
+  if (data && Array.isArray(data.list)) return data.list;
+  if (data && Array.isArray(data.data)) return data.data;
+  if (data && Array.isArray(data.items)) return data.items;
+  return [];
+}
+function extractPagecount(data) {
+  if (!data || typeof data !== "object") return 0;
+  const n = parseInt(data.pagecount ?? data.pageCount ?? data.pages ?? data.total_page ?? data.totalPages, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+function buildUpstreamUrl(source, page) {
+  const u = new URL(source.api_url);
+  if (source.kind === "generic") {
+    u.searchParams.set("page", String(page));
+    u.searchParams.set("pg", String(page));
+  } else {
+    if (!u.searchParams.get("ac")) u.searchParams.set("ac", "videolist");
+    if (!u.searchParams.get("at")) u.searchParams.set("at", "json");
+    u.searchParams.set("pg", String(page));
+  }
+  return u.toString();
+}
+const UPSERT_SQL =
+  "INSERT INTO items (source_id, source_vod_id, title, sub_title, type_id, type_name, year, area, lang, pic, remarks, content, actor, director, play_from, play_url, down_from, down_url, source_time, raw_json) " +
+  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+  "ON CONFLICT(source_id, source_vod_id) DO UPDATE SET " +
+  "title=excluded.title, sub_title=excluded.sub_title, type_id=excluded.type_id, type_name=excluded.type_name, " +
+  "year=excluded.year, area=excluded.area, lang=excluded.lang, pic=excluded.pic, remarks=excluded.remarks, " +
+  "content=excluded.content, actor=excluded.actor, director=excluded.director, play_from=excluded.play_from, " +
+  "play_url=excluded.play_url, down_from=excluded.down_from, down_url=excluded.down_url, " +
+  "source_time=excluded.source_time, raw_json=excluded.raw_json, updated_at=datetime('now')";
+async function upsertItems(env, sourceId, items) {
+  let n = 0;
+  for (let i = 0; i < items.length; i += 40) {
+    const chunk = items.slice(i, i + 40);
+    await env.DB.batch(chunk.map((it) =>
+      env.DB.prepare(UPSERT_SQL).bind(sourceId, it.source_vod_id, it.title, it.sub_title, it.type_id, it.type_name, it.year, it.area, it.lang, it.pic, it.remarks, it.content, it.actor, it.director, it.play_from, it.play_url, it.down_from, it.down_url, it.source_time, it.raw_json)
+    ));
+    n += chunk.length;
+  }
+  return n;
+}
+async function syncSource(env, source, pagesWanted) {
+  const started = new Date().toISOString();
+  let fetched = 0, upserted = 0, pagesDone = 0;
+  let lastPage = (source.next_page && source.next_page > 0) ? source.next_page : 1;
+  let nextPage = lastPage, status = "ok", errorMsg = "";
+  if (source.kind === "unsupported" || source.kind === "live") {
+    status = source.kind === "live" ? "skipped" : "error";
+    errorMsg = source.kind === "live"
+      ? "直播源为预留类型，不走点播同步；待提供直播订阅样例（m3u/txt）并对齐壳的直播导入格式后再启用"
+      : "非标准接口，未支持：需要该接口的真实响应样例 JSON 才能写适配器；未按 MacCMS 解析、未入库";
+    const finished0 = new Date().toISOString();
+    try {
+      await env.DB.prepare("UPDATE sources SET last_sync_at=?, last_status=?, last_error=?, updated_at=datetime('now') WHERE id=?").bind(finished0, status, errorMsg, source.id).run();
+      await env.DB.prepare("INSERT INTO sync_logs (source_id, started_at, finished_at, pages, fetched, upserted, status, error) VALUES (?, ?, ?, 0, 0, 0, ?, ?)").bind(source.id, started, finished0, status, errorMsg).run();
+    } catch {}
+    return { source_id: source.id, name: source.name, pages: 0, fetched: 0, upserted: 0, status, error: errorMsg, next_page: nextPage, started_at: started, finished_at: finished0 };
+  }
+  try {
+    const bad0 = validateUpstreamUrl(source.api_url, env);
+    if (bad0) throw new Error("SSRF 防护拦截：" + bad0);
+    for (let p = 0; p < pagesWanted; p++) {
+      if (p > 0) await sleep(350);
+      const data = await fetchUpstreamJson(buildUpstreamUrl(source, lastPage), env);
+      const rawList = extractList(data);
+      const pagecount = extractPagecount(data);
+      const items = rawList.map(normalizeItem).filter((x) => x && x.source_vod_id !== "");
+      if (items.length) upserted += await upsertItems(env, source.id, items);
+      fetched += rawList.length;
+      pagesDone += 1;
+      const thisPage = lastPage;
+      lastPage += 1;
+      if (pagecount > 0 && thisPage >= pagecount) { nextPage = 1; break; }
+      nextPage = lastPage;
+      if (!rawList.length) { nextPage = thisPage + 1; break; }
+    }
+  } catch (e) {
+    status = "error";
+    errorMsg = (e && e.message ? e.message : String(e)).slice(0, 500);
+  }
+  const finished = new Date().toISOString();
+  try {
+    await env.DB.prepare("UPDATE sources SET next_page=?, last_sync_at=?, last_status=?, last_error=?, updated_at=datetime('now') WHERE id=?").bind(nextPage, finished, status, errorMsg, source.id).run();
+    await env.DB.prepare("INSERT INTO sync_logs (source_id, started_at, finished_at, pages, fetched, upserted, status, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").bind(source.id, started, finished, pagesDone, fetched, upserted, status, errorMsg).run();
+  } catch (e) {
+    if (!errorMsg) errorMsg = (e && e.message ? e.message : String(e)).slice(0, 500);
+  }
+  return { source_id: source.id, name: source.name, pages: pagesDone, fetched, upserted, status, error: errorMsg, next_page: nextPage, started_at: started, finished_at: finished };
+}
+async function listSyncableSources(env) {
+  const res = await env.DB.prepare("SELECT * FROM sources WHERE enabled=1 AND kind NOT IN ('live', 'unsupported') ORDER BY id").all();
+  return res.results || [];
+}
+async function syncAll(env, pagesWanted) {
+  const rows = await listSyncableSources(env);
+  const results = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (i > 0) await sleep(350);
+    results.push(await syncSource(env, rows[i], pagesWanted));
+  }
+  return results;
+}
+// Cron 分片轮转：每轮只跑 CRON_BATCH_SOURCES 个源（子请求 10源x2页=20 < 50 上限，36 源约 4 轮覆盖），源间错峰不齐射
+async function syncCronBatch(env) {
+  const rows = await listSyncableSources(env);
+  if (!rows.length) return [];
+  const slot = Math.floor(Date.now() / (30 * 60 * 1000));
+  const start = (slot * CRON_BATCH_SOURCES) % rows.length;
+  const batch = [];
+  for (let i = 0; i < Math.min(CRON_BATCH_SOURCES, rows.length); i++) batch.push(rows[(start + i) % rows.length]);
+  const results = [];
+  for (let i = 0; i < batch.length; i++) {
+    if (i > 0) await sleep(350);
+    results.push(await syncSource(env, batch[i], 2));
+  }
+  return results;
+}
+
+// ---------- 管理 API ----------
+function validSourceInput(body, partial, env) {
+  const out = {};
+  if (!partial || body.name !== undefined) {
+    const name = str(body.name).trim();
+    if (!name) return { error: "name（来源名称）必填" };
+    out.name = name.slice(0, 200);
+  }
+  if (!partial || body.api_url !== undefined) {
+    const apiUrl = str(body.api_url).trim();
+    const bad = validateUpstreamUrl(apiUrl, env);
+    if (bad) return { error: "api_url 不可用：" + bad };
+    out.api_url = apiUrl.slice(0, 2000);
+  }
+  if (body.kind !== undefined) {
+    const k = str(body.kind).trim().toLowerCase();
+    if (!["maccms", "maccms-variant", "generic", "unsupported", "live"].includes(k)) return { error: "kind 只能是 maccms / maccms-variant / generic / unsupported / live" };
+    out.kind = k;
+  }
+  if (body.enabled !== undefined) out.enabled = body.enabled ? 1 : 0;
+  if (body.page_size !== undefined) out.page_size = clampInt(body.page_size, 20, 1, 200);
+  // 权利确认：新增必填、改地址必填（勾选留痕到 rights_confirmed_at）
+  const confirmed = body.rights_confirmed === true || body.rights_confirmed === 1 || body.rightsConfirmed === true;
+  const needConfirm = !partial || body.api_url !== undefined;
+  if (needConfirm && !confirmed) return { error: "请先确认：你有权使用该接口（勾选权利确认后才能保存）" };
+  if (confirmed) out.rights_confirmed_at = new Date().toISOString();
+  return { value: out };
+}
+async function handleAdmin(env, req, url, ctx) {
+  const auth = await adminAuth(env, req);
+  if (!auth.ok) return json({ error: auth.msg }, auth.status);
+  requireDb(env);
+  const path = url.pathname;
+  const method = req.method.toUpperCase();
+
+  if (path === "/api/admin/stats" && method === "GET") {
+    const itemsRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items").first();
+    const srcRow = await env.DB.prepare("SELECT COUNT(*) AS c, SUM(CASE WHEN enabled=1 THEN 1 ELSE 0 END) AS en FROM sources").first();
+    const typeRow = await env.DB.prepare("SELECT COUNT(DISTINCT type_name) AS c FROM items WHERE type_name <> ''").first();
+    const sub = await getSubRecord(env);
+    return json({
+      items: itemsRow ? itemsRow.c : 0,
+      sources: srcRow ? srcRow.c : 0,
+      enabled_sources: srcRow && srcRow.en ? srcRow.en : 0,
+      types: typeRow ? typeRow.c : 0,
+      subscription_configured: !!(sub && sub.value),
+      subscription_created_at: sub ? sub.updated_at : null,
+    });
+  }
+
+  if (path === "/api/admin/subscription" && method === "GET") {
+    const rec = await getSubRecord(env);
+    return json({ configured: !!(rec && rec.value), created_at: rec ? rec.updated_at : null, note: "明文令牌只在生成时显示一次，库里只存哈希；页面不回显明文。" });
+  }
+  if (path === "/api/admin/subscription/rotate" && method === "POST") {
+    const body = await readJsonBody(req);
+    if (!(body.confirm === true || body.confirm === 1)) return json({ error: "重置需二次确认：请带 confirm=true（旧令牌将立即失效，壳要改填新地址）" }, 400);
+    const plain = randomToken();
+    await setSubHash(env, await sha256hex(plain));
+    const origin = url.origin;
+    const importUrl = origin + "/api.php/provide/vod/?tk=" + plain;
+    return json({ ok: true, token_once: plain, import_url: importUrl, note: "请立即复制保存这条地址；刷新页面后不再显示明文，忘记只能重置。" });
+  }
+
+  if (path === "/api/admin/sources" && method === "GET") {
+    const res = await env.DB.prepare("SELECT * FROM sources ORDER BY id").all();
+    return json({ sources: res.results || [] });
+  }
+  if (path === "/api/admin/sources" && method === "POST") {
+    const body = await readJsonBody(req);
+    const v = validSourceInput(body, false, env);
+    if (v.error) return json({ error: v.error }, 400);
+    const val = v.value;
+    const info = await env.DB.prepare(
+      "INSERT INTO sources (name, api_url, kind, enabled, page_size, rights_confirmed_at) VALUES (?, ?, ?, ?, ?, ?)"
+    ).bind(val.name, val.api_url, val.kind || "maccms", val.enabled === undefined ? 1 : val.enabled, val.page_size || 20, val.rights_confirmed_at || null).run();
+    const row = await env.DB.prepare("SELECT * FROM sources WHERE id=?").bind(info.meta.last_row_id).first();
+    return json({ source: row }, 201);
+  }
+
+  const m = path.match(/^\/api\/admin\/sources\/(\d+)(\/sync)?$/);
+  if (m) {
+    const id = parseInt(m[1], 10);
+    const existing = await env.DB.prepare("SELECT * FROM sources WHERE id=?").bind(id).first();
+    if (!existing) return json({ error: "来源不存在" }, 404);
+    if (m[2] === "/sync" && method === "POST") {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const pages = clampInt(url.searchParams.get("pages") || body.pages, 2, 1, 20);
+      const wait = url.searchParams.get("wait") === "1" || body.wait === true || body.wait === 1;
+      if (wait) return json({ queued: false, result: await syncSource(env, existing, pages) });
+      if (ctx && ctx.waitUntil) ctx.waitUntil(syncSource(env, existing, pages));
+      return json({ queued: true, source_id: id, pages });
+    }
+    if (method === "GET") return json({ source: existing });
+    if (method === "PUT" || method === "PATCH") {
+      const body = await readJsonBody(req);
+      const v = validSourceInput(body, true, env);
+      if (v.error) return json({ error: v.error }, 400);
+      const sets = [], binds = [];
+      for (const k of ["name", "api_url", "kind", "enabled", "page_size", "rights_confirmed_at"]) {
+        if (v.value[k] !== undefined) { sets.push(k + "=?"); binds.push(v.value[k]); }
+      }
+      if (sets.length) {
+        binds.push(id);
+        await env.DB.prepare("UPDATE sources SET " + sets.join(", ") + ", updated_at=datetime('now') WHERE id=?").bind(...binds).run();
+      }
+      const row = await env.DB.prepare("SELECT * FROM sources WHERE id=?").bind(id).first();
+      return json({ source: row });
+    }
+    if (method === "DELETE") {
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM items WHERE source_id=?").bind(id),
+        env.DB.prepare("DELETE FROM sources WHERE id=?").bind(id),
+      ]);
+      return json({ deleted: id });
+    }
+    return json({ error: "不支持的方法" }, 405);
+  }
+
+  if (path === "/api/admin/sync-all" && method === "POST") {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const pages = clampInt(url.searchParams.get("pages") || body.pages, 2, 1, 20);
+    const wait = url.searchParams.get("wait") === "1" || body.wait === true || body.wait === 1;
+    if (wait) return json({ queued: false, results: await syncAll(env, pages) });
+    if (ctx && ctx.waitUntil) ctx.waitUntil(syncAll(env, pages));
+    const rows = await listSyncableSources(env);
+    return json({ queued: true, sources: rows.length, pages });
+  }
+
+  if (path === "/api/admin/sync-logs" && method === "GET") {
+    const limit = clampInt(url.searchParams.get("limit"), 20, 1, 100);
+    const sid = clampInt(url.searchParams.get("source_id"), 0, 0, 2147483647);
+    let res;
+    if (sid > 0) res = await env.DB.prepare("SELECT * FROM sync_logs WHERE source_id=? ORDER BY id DESC LIMIT ?").bind(sid, limit).all();
+    else res = await env.DB.prepare("SELECT * FROM sync_logs ORDER BY id DESC LIMIT ?").bind(limit).all();
+    return json({ logs: res.results || [] });
+  }
+  return json({ error: "未知管理接口" }, 404);
+}
+
+// ---------- CSV 导入（中文表头，括号尾缀清洗，跳过回显，按地址去重，导入即留痕权利确认时间）----------
+function cleanCsvAddress(cell) {
+  const m = String(cell || "").match(/https?:\/\/[^\s"',，；]+/i);
+  if (!m) return "";
+  let u = m[0];
+  const cut = u.search(/[（(]/);
+  if (cut > 0) u = u.slice(0, cut);
+  u = u.replace(/[)\]}>，。；;、）】》"]+$/, "");
+  return u;
+}
+function classifyApiUrl(urlStr) {
+  let u = null;
+  try { u = new URL(urlStr); } catch { return "generic"; }
+  const p = u.pathname.toLowerCase();
+  if (p.includes("/api.php/provide/vod")) return "maccms";
+  if (p.includes("xinlangapi.php/provide/vod") || p.includes("api_mac10.php")) return "maccms-variant";
+  if (p.includes("/api/json")) return "unsupported";
+  return "generic";
+}
+function parseCsvText(text) {
+  const rows = [];
+  let row = [], field = "", inQ = false;
+  const s = String(text || "").replace(/^﻿/, "");
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (inQ) {
+      if (c === '"') {
+        if (s[i + 1] === '"') { field += '"'; i++; } else inQ = false;
+      } else field += c;
+    } else if (c === '"') inQ = true;
+    else if (c === ",") { row.push(field); field = ""; }
+    else if (c === "\n" || c === "\r") {
+      if (c === "\r" && s[i + 1] === "\n") i++;
+      row.push(field); field = ""; rows.push(row); row = [];
+    } else field += c;
+  }
+  if (field !== "" || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((c) => String(c).trim() !== ""));
+}
+async function handleCsvImport(env, req) {
+  const auth = await adminAuth(env, req);
+  if (!auth.ok) return json({ error: auth.msg }, auth.status);
+  requireDb(env);
+  const text = await req.text();
+  let csvText = text;
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{")) {
+    try { const obj = JSON.parse(trimmed); if (obj && typeof obj.csv === "string") csvText = obj.csv; } catch {}
+  }
+  const rows = parseCsvText(csvText);
+  if (!rows.length) return json({ error: "CSV 为空" }, 400);
+  const header = rows[0].map((h) => String(h).trim());
+  const idx = {};
+  header.forEach((h, i) => { idx[h] = i; });
+  const addrIdx = idx["地址"] !== undefined ? idx["地址"] : -1;
+  if (addrIdx < 0) return json({ error: "缺少「地址」列，表头应为：序号,资源名称,类型,地址,状态" }, 400);
+  const nameIdx = idx["资源名称"] !== undefined ? idx["资源名称"] : (idx["名称"] !== undefined ? idx["名称"] : -1);
+  const seqIdx = idx["序号"] !== undefined ? idx["序号"] : -1;
+  const statusIdx = idx["状态"] !== undefined ? idx["状态"] : -1;
+  const existing = await env.DB.prepare("SELECT api_url FROM sources").all();
+  const existingUrls = new Set((existing.results || []).map((r) => r.api_url));
+  const seen = new Set(), skipped = [], toInsert = [], byKind = {};
+  let duplicates = 0;
+  const nowIso = new Date().toISOString();
+  for (let r = 1; r < rows.length; r++) {
+    const cells = rows[r];
+    const seq = seqIdx >= 0 ? str(cells[seqIdx]).trim() : String(r);
+    const name = (nameIdx >= 0 ? str(cells[nameIdx]).trim() : "") || ("来源" + seq);
+    const cleaned = cleanCsvAddress(addrIdx >= 0 ? str(cells[addrIdx]) : "");
+    if (!cleaned) { skipped.push({ seq, name, reason: "无可用 http(s) 地址（占位/缺失），已跳过，未编造补全" }); continue; }
+    const bad = validateUpstreamUrl(cleaned, env);
+    if (bad) { skipped.push({ seq, name, reason: "地址被拦截：" + bad }); continue; }
+    if (seen.has(cleaned) || existingUrls.has(cleaned)) { duplicates++; continue; }
+    seen.add(cleaned);
+    const kind = classifyApiUrl(cleaned);
+    byKind[kind] = (byKind[kind] || 0) + 1;
+    const statusCell = statusIdx >= 0 ? str(cells[statusIdx]).trim() : "";
+    const enabled = statusCell === "" ? 1 : (statusCell.includes("开") ? 1 : 0);
+    toInsert.push({ name: name.slice(0, 200), api_url: cleaned.slice(0, 2000), kind, enabled, rights: nowIso });
+  }
+  for (let i = 0; i < toInsert.length; i += 40) {
+    const chunk = toInsert.slice(i, i + 40);
+    await env.DB.batch(chunk.map((s) =>
+      env.DB.prepare("INSERT INTO sources (name, api_url, kind, enabled, page_size, rights_confirmed_at) VALUES (?, ?, ?, ?, 20, ?)").bind(s.name, s.api_url, s.kind, s.enabled, s.rights)
+    ));
+  }
+  return json({ total_rows: rows.length - 1, imported: toInsert.length, duplicates, skipped_count: skipped.length, skipped, by_kind: byKind, rights_confirmed_at: nowIso, note: "本次导入即视为管理员确认对这些接口有权使用，确认时间已留痕；无权或违规源请停用下架。" });
+}
+
+// ---------- 页面（亮色液态玻璃，手机优先；设置常量注入站名/投诉邮箱）----------
+function complaintLine() {
+  return COMPLAINT_EMAIL ? COMPLAINT_EMAIL : "（部署时填写真实联系邮箱）";
+}
+function loginPage() {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>登录 · ${SITE_NAME}</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1d2440;background:linear-gradient(160deg,#e7efff,#f2edff 48%,#e3f6ff);min-height:100vh}
+.blob{position:fixed;border-radius:50%;filter:blur(50px);opacity:.55}.b1{width:260px;height:260px;background:#9db4ff;top:-80px;right:-60px}.b2{width:220px;height:220px;background:#d3a6ff;bottom:60px;left:-90px}
+.wrap{position:relative;max-width:440px;margin:0 auto;padding:56px 16px 24px}
+.card{background:rgba(255,255,255,.68);border:1px solid rgba(255,255,255,.95);box-shadow:0 16px 40px rgba(84,102,190,.16);backdrop-filter:blur(14px);border-radius:24px;padding:26px 22px 22px;text-align:center}
+.brand{font-size:26px;font-weight:800}.brand span{background:linear-gradient(90deg,#5f7cff,#a65cff);-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{color:#5d6785;font-size:14px;margin-top:8px;line-height:1.65}
+.lock{display:inline-block;margin-top:14px;padding:6px 14px;border-radius:999px;background:#e6ecff;color:#3d4b8f;font-size:12px;font-weight:700}
+label{display:block;text-align:left;font-size:13px;color:#5d6785;font-weight:600;margin:22px 2px 8px}
+.inp{width:100%;height:52px;border-radius:16px;border:1px solid rgba(255,255,255,.95);background:rgba(255,255,255,.85);padding:0 16px;font-size:16px;color:#1d2440;outline:none}
+.btn{margin-top:16px;width:100%;height:52px;border:0;border-radius:16px;background:linear-gradient(90deg,#5f7cff,#a65cff);color:#fff;font-size:16px;font-weight:700;box-shadow:0 10px 24px rgba(122,108,255,.35);cursor:pointer}
+.err{display:none;margin-top:12px;border-radius:14px;background:#fff0f3;border:1px solid #ffd3dd;color:#b02a3f;font-size:13px;line-height:1.6;padding:10px 12px;text-align:left}
+.notes{margin-top:16px;text-align:left;font-size:13px;color:#5d6785;line-height:1.75}.notes b{color:#1d2440}
+.foot{margin-top:18px;text-align:center;font-size:12px;color:#5d6785;line-height:1.7}
+</style></head><body>
+<div class="blob b1"></div><div class="blob b2"></div>
+<div class="wrap"><div class="card">
+<div class="brand"><span>${SITE_NAME}</span></div>
+<div class="sub">个人自用采集目录<br>登录后才能看目录与管理源，没有注册和访客浏览。</div>
+<span class="lock">仅个人使用 · 不公开收录</span>
+<form id="loginForm">
+<label for="token">管理口令</label>
+<input class="inp" id="token" type="password" placeholder="输入你的管理口令" autocomplete="current-password">
+<button class="btn" type="submit">登录</button>
+</form>
+<div class="err" id="err"></div>
+<div class="notes"><b>登录后去哪：</b>目录海报墙和后台管理共用同一个登录会话。<br><b>会话：</b>登录成功发 HttpOnly Cookie，7 天过期；过期自动回登录页。<br><b>口令来源：</b>只存在 Cloudflare Worker 的 ADMIN_TOKEN secret 里，聊天和仓库里都没有。</div>
+</div>
+<p class="foot">本站仅保存目录元数据，不保存、不转发视频文件。<br>权利方投诉与下架联系：${complaintLine()}</p>
+</div>
+<script>
+var next=new URLSearchParams(location.search).get('next')||'/';
+if(next.charAt(0)!=='/'||next.charAt(1)==='/') next='/';
+document.getElementById('loginForm').addEventListener('submit',function(ev){
+  ev.preventDefault();
+  var v=document.getElementById('token').value;
+  var errEl=document.getElementById('err');
+  fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:v})}).then(function(r){
+    return r.json().then(function(d){ if(!r.ok) throw new Error(d.error||'登录失败'); return d; });
+  }).then(function(){ location.href=next; }).catch(function(e){ errEl.style.display='block'; errEl.textContent=e.message; });
+});
+</script></body></html>`;
+}
+function frontPage() {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>${SITE_NAME}</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1d2440;background:linear-gradient(160deg,#e7efff,#f2edff 48%,#e3f6ff);min-height:100vh}
+.blob{position:fixed;border-radius:50%;filter:blur(50px);opacity:.55;z-index:0}.b1{width:260px;height:260px;background:#9db4ff;top:-80px;right:-60px}.b2{width:220px;height:220px;background:#d3a6ff;bottom:60px;left:-90px}
+.wrap{position:relative;z-index:1;max-width:520px;margin:0 auto;padding:14px 16px 20px}
+.glass{background:rgba(255,255,255,.62);border:1px solid rgba(255,255,255,.9);box-shadow:0 10px 30px rgba(84,102,190,.14);backdrop-filter:blur(14px)}
+header{display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:20px}
+.brand{font-size:19px;font-weight:700;flex:1}.brand span{background:linear-gradient(90deg,#5f7cff,#a65cff);-webkit-background-clip:text;background-clip:text;color:transparent}
+.lockpill{padding:6px 12px;border-radius:999px;background:#e6ecff;color:#3d4b8f;font-size:12px;font-weight:700;white-space:nowrap}
+.headbtn{width:44px;height:44px;border-radius:14px;border:1px solid rgba(255,255,255,.9);background:rgba(255,255,255,.75);font-size:18px;color:#46518c;text-decoration:none;display:flex;align-items:center;justify-content:center}
+.search{display:flex;align-items:center;gap:8px;margin-top:12px;border-radius:18px;padding:0 8px 0 16px;height:52px}
+.search input{flex:1;border:0;outline:0;background:transparent;font-size:16px;color:#1d2440;min-width:0}
+.search button{height:40px;padding:0 18px;border:0;border-radius:13px;color:#fff;font-size:15px;background:linear-gradient(90deg,#5f7cff,#a65cff)}
+.cats{display:flex;gap:8px;overflow-x:auto;padding:12px 2px 4px;scrollbar-width:none}.cats::-webkit-scrollbar{display:none}
+.chip{flex:0 0 auto;min-height:38px;padding:0 16px;border-radius:999px;border:1px solid rgba(255,255,255,.9);background:rgba(255,255,255,.55);color:#3d4769;font-size:14px}
+.chip.on{background:linear-gradient(90deg,#5f7cff,#a65cff);color:#fff;border-color:transparent;font-weight:600}
+.filters{display:flex;gap:8px;margin-top:8px}.filters .sel{flex:1;height:40px;border-radius:13px;border:1px solid rgba(255,255,255,.9);background:rgba(255,255,255,.62);color:#3d4769;font-size:14px;padding:0 10px;min-width:0}
+.note{font-size:12px;color:#5d6785;margin:10px 2px 0;min-height:16px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px 10px;margin-top:10px}
+.card{border-radius:18px;overflow:hidden;background:rgba(255,255,255,.72);border:1px solid rgba(255,255,255,.95);box-shadow:0 8px 22px rgba(84,102,190,.13);cursor:pointer}
+.card img{width:100%;aspect-ratio:3/4;object-fit:cover;display:block;background:#dfe6fb}
+.nopic{aspect-ratio:3/4;display:flex;align-items:center;justify-content:center;background:linear-gradient(160deg,#dfe6fb,#eef1ff);color:#5d6785;font-size:13px;font-weight:600}
+.meta{padding:7px 9px 9px}.meta .t{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.meta .s{font-size:11px;color:#5d6785;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.skel{aspect-ratio:3/4;background:linear-gradient(100deg,#e3e9fa 40%,#f4f6ff 50%,#e3e9fa 60%);background-size:200% 100%;animation:sh 1.4s infinite}
+@keyframes sh{to{background-position:-200% 0}}
+.statebox{display:none;margin-top:14px;border-radius:16px;padding:16px 12px;font-size:13px;color:#5d6785;text-align:center}
+.statebox b{display:block;color:#1d2440;font-size:14px;margin-bottom:4px}
+.statebox button{margin-top:8px;height:40px;padding:0 18px;border-radius:12px;border:0;background:linear-gradient(90deg,#5f7cff,#a65cff);color:#fff;font-size:14px}
+#moreWrap{text-align:center;margin-top:14px}#more{height:48px;padding:0 30px;border-radius:14px;border:1px solid rgba(255,255,255,.9);background:rgba(255,255,255,.7);color:#33407c;font-size:15px;font-weight:600}
+#more:disabled{opacity:.45}
+.foot{margin-top:16px;text-align:center;font-size:12px;color:#5d6785;line-height:1.7}
+.sheetwrap{display:none;position:fixed;inset:0;z-index:5;background:rgba(40,48,90,.28);backdrop-filter:blur(3px)}
+.sheet{position:absolute;left:0;right:0;bottom:0;max-height:88vh;overflow:auto;background:rgba(255,255,255,.92);border-radius:24px 24px 0 0;padding:18px 18px 26px;border-top:1px solid #fff}
+.sheet h2{margin:0 0 4px;font-size:22px}.sheet .sub2{color:#5d6785;font-size:13px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.mchip{padding:7px 13px;border-radius:999px;background:#eef1ff;color:#3d4b8f;font-size:13px;font-weight:600}
+.info{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;margin-top:14px}.info .k{font-size:12px;color:#5d6785}.info .v{font-size:15px;font-weight:600;margin-top:2px}
+.sheet p.desc{font-size:14px;line-height:1.7;color:#3d4769}
+.lines{display:flex;gap:8px;flex-wrap:wrap}.line{height:42px;padding:0 16px;border-radius:12px;border:1px solid #dfe5fb;background:#f4f6ff;color:#3d4769;font-size:14px}
+.line.on{background:linear-gradient(90deg,#5f7cff,#a65cff);color:#fff;border-color:transparent;font-weight:600}
+.eps{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.ep{min-width:52px;height:44px;padding:0 12px;border-radius:13px;border:1px solid #dfe5fb;background:#f4f6ff;color:#33407c;font-size:14px}
+.policy{margin-top:14px;border-radius:16px;padding:12px 14px;background:#eef3ff;border:1px solid #dbe4ff;color:#46518c;font-size:13px;line-height:1.65}
+.closebtn{float:right;width:42px;height:42px;border-radius:13px;border:1px solid #dfe5fb;background:#fff;color:#46518c;font-size:16px}
+@media(min-width:760px){.wrap{max-width:1080px}.grid{grid-template-columns:repeat(6,1fr)}.sheet{left:50%;right:auto;width:680px;transform:translateX(-50%);border-radius:24px;bottom:24px}}
+</style></head><body>
+<div class="blob b1"></div><div class="blob b2"></div>
+<div class="wrap">
+<header class="glass"><div class="brand"><span>${SITE_NAME}</span></div><span class="lockpill">仅个人使用</span><a class="headbtn" href="/admin" aria-label="管理">⚙</a></header>
+<div class="search glass"><input id="kw" type="search" placeholder="搜索片名、演员…"><button id="go" type="button">搜索</button></div>
+<div class="cats" id="cats"></div>
+<div class="filters">
+<select class="sel" id="typeSel"><option value="">分类：全部</option></select>
+<input class="sel" id="year" type="text" inputmode="numeric" placeholder="年份">
+<select class="sel" id="sortSel"><option value="">排序：最新</option><option value="name">片名</option></select>
+</div>
+<p class="note" id="status">加载中…</p>
+<div id="grid" class="grid"></div>
+<div class="statebox glass" id="emptyBox"><b>没有找到匹配的目录</b>换个关键词再试试</div>
+<div class="statebox glass" id="failBox"><b>网络出了点问题</b><br><button id="retryBtn" type="button">重新加载</button></div>
+<div id="moreWrap"><button id="more" type="button">加载更多</button></div>
+<p class="foot">本站仅保存目录元数据，不保存、不转发视频文件。权利方投诉与下架联系：${complaintLine()}<br>全部接口由站长自行确认有权使用，违规源可一键停用下架。本站为个人自用目录，不公开收录。</p>
+</div>
+<div class="sheetwrap" id="sheetWrap"><div class="sheet" id="sheet"></div></div>
+<script>
+var page=1, ended=false, busy=false, curType='', sortMode='';
+var grid=document.getElementById('grid'), statusEl=document.getElementById('status');
+var kwEl=document.getElementById('kw'), typeEl=document.getElementById('typeSel'), yearEl=document.getElementById('year'), sortEl=document.getElementById('sortSel'), catsEl=document.getElementById('cats');
+var moreBtn=document.getElementById('more'), emptyBox=document.getElementById('emptyBox'), failBox=document.getElementById('failBox');
+function apiUrl(params){ return '/api.php/provide/vod/?' + params.toString(); }
+function el(tag, cls, text){ var d=document.createElement(tag); if(cls) d.className=cls; if(text!=null) d.textContent=text; return d; }
+function loadTypes(){
+  fetch(apiUrl(new URLSearchParams({ac:'list'}))).then(function(r){ if(r.status===401){ location.href='/login?next=/'; throw new Error('login'); } return r.json(); }).then(function(d){
+    var all=document.createElement('button'); all.className='chip on'; all.type='button'; all.textContent='全部';
+    all.onclick=function(){ setType('', all); }; catsEl.appendChild(all);
+    (d.class||[]).forEach(function(c){
+      var o=document.createElement('option'); o.value=c.type_id; o.textContent=c.type_name; typeEl.appendChild(o);
+      var b=document.createElement('button'); b.className='chip'; b.type='button'; b.textContent=c.type_name;
+      b.onclick=function(){ setType(c.type_id, b); }; catsEl.appendChild(b);
+    });
+  }).catch(function(){});
+}
+function setType(t, btn){
+  curType=t; typeEl.value=t;
+  var chips=catsEl.querySelectorAll('.chip'); for(var i=0;i<chips.length;i++) chips[i].classList.remove('on');
+  if(btn) btn.classList.add('on');
+  ended=false; load(true);
+}
+function showSkel(){
+  grid.textContent='';
+  for(var i=0;i<6;i++){ var c=el('div','card'); var s=el('div','skel'); c.appendChild(s); var mt=el('div','meta'); mt.appendChild(el('div','t','加载中')); mt.appendChild(el('div','s','·')); c.appendChild(mt); grid.appendChild(c); }
+}
+function card(it){
+  var d=el('div','card');
+  if(it.vod_pic){ var img=document.createElement('img'); img.src=it.vod_pic; img.alt=it.vod_name||''; img.loading='lazy'; img.onerror=function(){ var n=el('div','nopic','暂无海报'); img.parentNode.replaceChild(n,img); }; d.appendChild(img); }
+  else d.appendChild(el('div','nopic','暂无海报'));
+  var mt=el('div','meta'); mt.appendChild(el('div','t',it.vod_name||'')); 
+  var parts=[]; if(it.vod_year) parts.push(it.vod_year); if(it.type_name) parts.push(it.type_name); if(it.vod_remarks) parts.push(it.vod_remarks);
+  mt.appendChild(el('div','s',parts.join(' · '))); d.appendChild(mt);
+  d.onclick=function(){ openDetail(it.vod_id); };
+  return d;
+}
+function load(reset){
+  if(busy||ended) return;
+  if(reset){ page=1; ended=false; }
+  busy=true; failBox.style.display='none';
+  if(reset) showSkel();
+  statusEl.textContent='加载中…';
+  var p=new URLSearchParams({ac:'videolist', pg:String(page), limit:'24'});
+  var wd=kwEl.value.trim(); if(wd) p.set('wd',wd);
+  var t=curType||typeEl.value; if(t) p.set('t',t);
+  var y=yearEl.value.trim(); if(y) p.set('year',y);
+  fetch(apiUrl(p)).then(function(r){ if(r.status===401){ location.href='/login?next=/'; throw new Error('login'); } return r.json(); }).then(function(d){
+    busy=false;
+    if(reset) grid.textContent='';
+    var list=d.list||[];
+    if(sortMode==='name') list=list.slice().sort(function(a,b){ return (a.vod_name||'').localeCompare(b.vod_name||'','zh'); });
+    list.forEach(function(it){ grid.appendChild(card(it)); });
+    if(!list.length || (d.pagecount && page>=d.pagecount)) ended=true;
+    emptyBox.style.display=(reset&&!list.length)?'block':'none';
+    statusEl.textContent='共 '+(d.total||0)+' 条 · 数据来自已配置的采集接口';
+    moreBtn.disabled=ended; moreBtn.textContent=ended?'已经到底了':'加载更多';
+    page+=1;
+  }).catch(function(e){ busy=false; if(e.message!=='login'){ failBox.style.display='block'; statusEl.textContent='加载失败'; } });
+}
+function openDetail(id){
+  var wrap=document.getElementById('sheetWrap'), sheet=document.getElementById('sheet');
+  sheet.textContent='加载中…'; wrap.style.display='block';
+  fetch(apiUrl(new URLSearchParams({ac:'detail', ids:id}))).then(function(r){ return r.json(); }).then(function(d){
+    var it=(d.list||[])[0]; if(!it){ sheet.textContent='没有找到这条目录'; return; }
+    sheet.textContent='';
+    var close=el('button','closebtn','✕'); close.type='button'; close.onclick=function(){ wrap.style.display='none'; }; sheet.appendChild(close);
+    sheet.appendChild(el('h2','',it.vod_name||''));
+    sheet.appendChild(el('div','sub2',it.vod_sub||''));
+    var chips=el('div','chips');
+    [it.type_name,it.vod_year,it.vod_area,it.vod_lang].forEach(function(x){ if(x) chips.appendChild(el('span','mchip',x)); });
+    sheet.appendChild(chips);
+    var info=el('div','info');
+    [['状态备注',it.vod_remarks],['更新时间',it.vod_time],['主演',it.vod_actor],['导演',it.vod_director]].forEach(function(pair){
+      if(pair[1]){ var cell=el('div',''); cell.appendChild(el('div','k',pair[0])); cell.appendChild(el('div','v',pair[1])); info.appendChild(cell); }
+    });
+    sheet.appendChild(info);
+    if(it.vod_content){ sheet.appendChild(el('p','desc',it.vod_content)); }
+    var froms=String(it.vod_play_from||'').split('$$$');
+    var urls=String(it.vod_play_url||'').split('$$$');
+    if(froms.length&&froms[0]){
+      var h=el('h3','','线路与选集'); sheet.appendChild(h);
+      var lines=el('div','lines'); var eps=el('div','eps');
+      froms.forEach(function(f,i){
+        var b=el('button','line'+(i===0?' on':''),f||('线路'+(i+1))); b.type='button';
+        b.onclick=function(){
+          var bs=lines.querySelectorAll('.line'); for(var j=0;j<bs.length;j++) bs[j].classList.remove('on'); b.classList.add('on');
+          renderEps(eps, urls[i]||'');
+        }; lines.appendChild(b);
+        if(i===0) renderEps(eps, urls[i]||'');
+      });
+      sheet.appendChild(lines); sheet.appendChild(eps);
+    } else if(urls[0]){
+      var h2=el('h3','','选集'); sheet.appendChild(h2);
+      var eps2=el('div','eps'); renderEps(eps2, urls[0]); sheet.appendChild(eps2);
+    }
+    var pol=el('div','policy','播放口径：本站只保存目录信息和接口返回的线路 / 集数地址字段，不下载、不托管视频文件。地址由你的播放器壳按该地址播放；地址失效时回目录刷新即可。');
+    sheet.appendChild(pol);
+  }).catch(function(){ sheet.textContent='详情加载失败，关掉重试一次。'; });
+}
+function renderEps(box, str){
+  box.textContent='';
+  String(str||'').split('#').filter(Boolean).forEach(function(ep){
+    var name=String(ep).split('$')[0]||'选集';
+    box.appendChild(el('button','ep',name));
+  });
+}
+document.getElementById('go').addEventListener('click',function(){ ended=false; load(true); });
+document.getElementById('retryBtn').addEventListener('click',function(){ ended=false; load(true); });
+kwEl.addEventListener('keydown',function(e){ if(e.key==='Enter'){ ended=false; load(true); } });
+typeEl.addEventListener('change',function(){ curType=typeEl.value; var chips=catsEl.querySelectorAll('.chip'); for(var i=0;i<chips.length;i++) chips[i].classList.remove('on'); if(chips[0]) chips[0].classList.add('on'); ended=false; load(true); });
+sortEl.addEventListener('change',function(){ sortMode=sortEl.value; ended=false; load(true); });
+moreBtn.addEventListener('click',function(){ load(false); });
+document.getElementById('sheetWrap').addEventListener('click',function(e){ if(e.target.id==='sheetWrap') e.target.style.display='none'; });
+loadTypes(); load(true);
+</script></body></html>`;
+}
+function adminPage() {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>管理 · ${SITE_NAME}</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1d2440;background:linear-gradient(165deg,#e7efff,#f2edff 55%,#e3f6ff);min-height:100vh}
+.blob{position:fixed;border-radius:50%;filter:blur(48px);opacity:.5}.b1{width:220px;height:220px;background:#9db4ff;top:-70px;right:-50px}.b2{width:190px;height:190px;background:#d3a6ff;bottom:30px;left:-70px}
+.wrap{position:relative;max-width:980px;margin:0 auto;padding:14px 16px 28px}
+.top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.top h1{font-size:22px;margin:0;flex:1}.top h1 span{background:linear-gradient(90deg,#5f7cff,#a65cff);-webkit-background-clip:text;background-clip:text;color:transparent}
+.btn{min-height:44px;padding:0 18px;border-radius:14px;border:1px solid #dfe5fb;background:#f4f6ff;color:#33407c;font-size:14px;font-weight:600;cursor:pointer}
+.btn.pri{background:linear-gradient(90deg,#5f7cff,#a65cff);color:#fff;border-color:transparent;box-shadow:0 8px 18px rgba(122,108,255,.3)}
+.btn.del{background:#fff0f3;color:#b02a3f;border-color:#ffd3dd}
+.btn:disabled{opacity:.5}
+.card{margin-top:12px;border-radius:20px;padding:16px;background:rgba(255,255,255,.72);border:1px solid rgba(255,255,255,.95);box-shadow:0 10px 26px rgba(84,102,190,.13)}
+.card.grad{background:linear-gradient(140deg,rgba(95,124,255,.14),rgba(166,92,255,.12)),rgba(255,255,255,.72)}
+.card h2{margin:0 0 8px;font-size:16px}.card p{font-size:13px;line-height:1.65;color:#5d6785;margin:6px 0}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.stat{border-radius:18px;padding:14px;background:rgba(255,255,255,.68);border:1px solid rgba(255,255,255,.95)}
+.stat .k{font-size:12px;color:#5d6785}.stat .v{font-size:24px;font-weight:800;margin-top:4px}.stat .s{font-size:12px;color:#5d6785;margin-top:2px}
+input,select,textarea{background:rgba(255,255,255,.85);color:#1d2440;border:1px solid #dfe5fb;border-radius:12px;padding:10px 12px;font-size:14px;min-height:44px}
+textarea{width:100%}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+.err{color:#b02a3f;font-size:13px;min-height:18px}.ok{color:#137a4a;font-size:13px}
+.src{margin-top:10px;border-radius:18px;padding:14px 16px;background:rgba(255,255,255,.78);border:1px solid rgba(255,255,255,.95);box-shadow:0 8px 22px rgba(84,102,190,.11)}
+.src .nm{font-size:16px;font-weight:700}
+.kind{padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#e6ecff;color:#3d4b8f;margin-left:8px}
+.kind.var{background:#ece4ff;color:#6a3fc9}.kind.uns{background:#ffeec2;color:#8a6400}.kind.live{background:#eef1f7;color:#5d6785}
+.src .url{font-size:12px;color:#5d6785;margin-top:7px;word-break:break-all;line-height:1.55}
+.src .meta{font-size:12px;color:#5d6785;margin-top:5px}
+.srcerr{margin-top:8px;font-size:13px;color:#b02a3f;background:#fff0f3;border-radius:12px;padding:9px 11px;line-height:1.55}
+pre{background:#fff;border:1px solid #e6ebfa;border-radius:14px;padding:12px;overflow:auto;font-size:12px;white-space:pre-wrap;color:#3d4769;max-height:320px}
+label.chk{display:flex;gap:8px;align-items:flex-start;font-size:13px;color:#3d4769;line-height:1.6;background:#fff7e0;border:1px solid #ffe2a3;border-radius:14px;padding:10px 12px}
+label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
+.addr{margin-top:10px;border-radius:14px;background:#eef1ff;border:1px solid #dbe4ff;padding:12px;font-size:13px;line-height:1.6;word-break:break-all;color:#33407c;font-weight:600}
+.warn{margin-top:10px;font-size:13px;line-height:1.65;color:#7a5a00;background:#fff3d9;border:1px solid #ffe2a3;border-radius:14px;padding:11px 13px}
+.pill{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#dcf7e8;color:#137a4a}
+.pill.off{background:#ffe3e8;color:#b02a3f}
+.foot{margin-top:14px;text-align:center;font-size:12px;color:#5d6785;line-height:1.7}
+@media(min-width:860px){.stats{grid-template-columns:repeat(4,1fr)}}
+</style></head><body>
+<div class="blob b1"></div><div class="blob b2"></div>
+<div class="wrap">
+<div class="top"><h1><span>${SITE_NAME}</span> · 管理</h1><a class="btn" href="/" style="text-decoration:none;display:inline-flex;align-items:center">看目录</a><button class="btn" id="logoutBtn" type="button">退出登录</button></div>
+<p class="err" id="globalErr"></p>
+<div class="stats">
+<div class="stat"><div class="k">目录条目</div><div class="v" id="stItems">—</div><div class="s">已入库去重</div></div>
+<div class="stat"><div class="k">采集源</div><div class="v" id="stSources">—</div><div class="s" id="stEnabled">—</div></div>
+<div class="stat"><div class="k">分类数量</div><div class="v" id="stTypes">—</div><div class="s">由条目自动归类</div></div>
+<div class="stat"><div class="k">登录会话</div><div class="v" style="font-size:16px;padding-top:6px">已登录</div><div class="s">HttpOnly Cookie · 7 天过期</div></div>
+</div>
+
+<div class="card grad">
+<h2>我的订阅（给播放器壳用）</h2>
+<p>壳里添加本站为源时填带令牌的地址。网页登录和壳令牌是两套校验，互不通用。</p>
+<div id="subState">读取中…</div>
+<div class="addr" id="subOnce" style="display:none"></div>
+<div class="row"><button class="btn pri" id="subRotate" type="button">重新生成令牌</button><button class="btn" id="subCopy" type="button" disabled>复制导入地址</button></div>
+<div class="warn">重新生成后旧令牌立即失效，壳要改填新地址；重置前会二次确认。明文只在生成那一刻显示一次，库里只存哈希，刷新后不再显示。</div>
+</div>
+
+<div class="card">
+<h2>新增 / 编辑来源</h2>
+<input type="hidden" id="editId">
+<div class="row"><input id="name" placeholder="来源名称" style="flex:1;min-width:150px">
+<input id="api_url" placeholder="接口地址，如 https://example.com/api.php/provide/vod/" style="flex:2;min-width:220px"></div>
+<div class="row"><select id="kind">
+<option value="maccms">标准 MacCMS provide</option>
+<option value="maccms-variant">MacCMS 变体（xinlang / api_mac10）</option>
+<option value="generic">通用 JSON 列表</option>
+<option value="unsupported">非标准接口（未支持）</option>
+<option value="live">直播（预留，v1 不点播同步）</option>
+</select>
+<label style="font-size:14px"><input id="enabled" type="checkbox" checked style="min-height:0"> 启用</label>
+<button class="btn pri" id="saveSrc" type="button">保存来源</button><button class="btn" id="cancelEdit" type="button" style="display:none">取消编辑</button></div>
+<label class="chk"><input id="rightsConfirm" type="checkbox"><span>我确认对这个接口有权使用（只采有权使用的接口元数据，不绕过登录/付费/DRM）。勾选会留痕确认时间；没勾选保存不了。</span></label>
+</div>
+
+<div class="card">
+<h2>CSV 批量导入（点播源收藏表）</h2>
+<p>表头应为：序号,资源名称,类型,地址,状态。地址尾部的重复括号网址会自动截掉；没有可用地址的行会跳过并回显，不会编造补全；按清洗后地址去重。导入即视为确认对这些接口有权使用并留痕。整份收藏只在后台导入，不要进公开仓库。</p>
+<textarea id="csvText" rows="6" placeholder="在这里粘贴 CSV 全文，或用下方按钮选择 .csv 文件"></textarea>
+<div class="row"><input id="csvFile" type="file" accept=".csv,text/csv"><button class="btn pri" id="importCsv" type="button">导入 CSV</button></div>
+<pre id="csvResult">导入结果会显示在这里</pre>
+</div>
+
+<div class="card">
+<h2>来源与同步</h2>
+<div class="row"><button class="btn pri" id="syncAll" type="button">同步全部启用源（等完成）</button><button class="btn" id="reload" type="button">刷新</button></div>
+<div id="sources"></div>
+<p class="ok" id="syncMsg"></p>
+</div>
+
+<div class="card">
+<h2>最近同步日志</h2>
+<pre id="logs">—</pre>
+<h2 style="margin-top:18px">直播订阅（预留）</h2>
+<p>V1 先留空位：等提供以前的直播订阅样例（m3u/txt），再对齐播放器壳的直播导入格式。不内置来路不明的节目流，不做代理转发。</p>
+<h2 style="margin-top:18px">设置说明</h2>
+<p>定时同步：Cron 每 30 分钟跑一轮分片（每轮 10 个源轮转，源多时约几轮覆盖完，不齐射）。口令只存于 Worker secret ADMIN_TOKEN，页面不回显明文。权利方投诉下架联系：${complaintLine()}（部署时填真实邮箱，违规源在上面停用即可下架。）</p>
+</div>
+<p class="foot">仅个人使用 · 页面不公开收录（noindex/no-follow）<br>本站只存目录元数据，不存、不转发视频文件。</p>
+</div>
+<script>
+function showErr(m){ document.getElementById('globalErr').textContent=m||''; }
+function api(path, opts){
+  opts=opts||{}; opts.headers=opts.headers||{};
+  var isJson=opts.body&&opts.headers['Content-Type']==='application/json';
+  return fetch(path,opts).then(function(r){
+    return r.json().catch(function(){ return {}; }).then(function(d){
+      if(r.status===401){ location.href='/login?next=/admin'; throw new Error('请重新登录'); }
+      if(!r.ok) throw new Error(d.error||('HTTP '+r.status));
+      return d;
+    });
+  });
+}
+function kindLabel(k){
+  if(k==='maccms') return ['标准 MacCMS',''];
+  if(k==='maccms-variant') return ['MacCMS 变体',' var'];
+  if(k==='generic') return ['通用 JSON',''];
+  if(k==='unsupported') return ['非标准 · 未支持',' uns'];
+  if(k==='live') return ['直播（预留）',' live'];
+  return [k,''];
+}
+var lastImportUrl='';
+function loadSub(){
+  api('/api/admin/subscription').then(function(d){
+    var box=document.getElementById('subState');
+    if(d.configured){
+      box.innerHTML=''; var p=document.createElement('span'); p.className='pill'; p.textContent='令牌有效中'; box.appendChild(p);
+      box.appendChild(document.createTextNode(' 上次生成：'+(d.created_at||'—')+' · 明文不回显，忘记只能重置'));
+    } else {
+      box.innerHTML=''; var p2=document.createElement('span'); p2.className='pill off'; p2.textContent='尚未生成'; box.appendChild(p2);
+      box.appendChild(document.createTextNode(' 点「重新生成令牌」生成后，把带令牌的地址填进播放器壳。'));
+    }
+  }).catch(function(e){ showErr(e.message); });
+}
+document.getElementById('subRotate').addEventListener('click',function(){
+  if(!confirm('确定重新生成订阅令牌？旧令牌立即失效，播放器壳要改填新地址。')) return;
+  api('/api/admin/subscription/rotate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:true})}).then(function(d){
+    lastImportUrl=d.import_url;
+    var once=document.getElementById('subOnce'); once.style.display='block'; once.textContent=d.import_url;
+    document.getElementById('subCopy').disabled=false;
+    showErr(''); loadSub();
+  }).catch(function(e){ showErr(e.message); });
+});
+document.getElementById('subCopy').addEventListener('click',function(){
+  if(!lastImportUrl) return;
+  if(navigator.clipboard&&navigator.clipboard.writeText){ navigator.clipboard.writeText(lastImportUrl).then(function(){ showErr('已复制导入地址，去壳里粘贴。'); }); }
+  else { showErr('请手动复制上面这条地址：'+lastImportUrl); }
+});
+document.getElementById('logoutBtn').addEventListener('click',function(){
+  fetch('/api/auth/logout',{method:'POST'}).then(function(){ location.href='/login'; });
+});
+function sourceCard(s){
+  var d=document.createElement('div'); d.className='src';
+  var head=document.createElement('div');
+  var nm=document.createElement('span'); nm.className='nm'; nm.textContent='#'+s.id+' '+s.name; head.appendChild(nm);
+  var kl=kindLabel(s.kind); var kb=document.createElement('span'); kb.className='kind'+kl[1]; kb.textContent=kl[0]; head.appendChild(kb);
+  head.appendChild(document.createTextNode(s.enabled?' · 已启用':' · 已停用'));
+  d.appendChild(head);
+  var url=document.createElement('div'); url.className='url'; url.textContent=s.api_url; d.appendChild(url);
+  var meta=document.createElement('div'); meta.className='meta';
+  meta.textContent='上次同步 '+(s.last_sync_at||'—')+' · 状态 '+(s.last_status||'—')+' · 下次拉取第 '+(s.next_page||1)+' 页'+(s.rights_confirmed_at?' · 权利确认 '+s.rights_confirmed_at:' · 未留痕确认');
+  d.appendChild(meta);
+  if(s.last_error){ var er=document.createElement('div'); er.className='srcerr'; er.textContent=s.last_error; d.appendChild(er); }
+  var row=document.createElement('div'); row.className='row';
+  function mk(label, cls, fn){ var b=document.createElement('button'); b.type='button'; b.className='btn '+cls; b.textContent=label; b.onclick=fn; return b; }
+  row.appendChild(mk('同步','pri',function(){ document.getElementById('syncMsg').textContent='同步「'+s.name+'」中…'; api('/api/admin/sources/'+s.id+'/sync?wait=1&pages=2',{method:'POST'}).then(function(){ document.getElementById('syncMsg').textContent='同步完成'; loadAll(); }).catch(function(e){ showErr(e.message); }); }));
+  row.appendChild(mk(s.enabled?'停用':'启用','',function(){ api('/api/admin/sources/'+s.id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:s.enabled?0:1})}).then(loadAll).catch(function(e){ showErr(e.message); }); }));
+  row.appendChild(mk('编辑','',function(){
+    document.getElementById('editId').value=s.id;
+    document.getElementById('name').value=s.name;
+    document.getElementById('api_url').value=s.api_url;
+    document.getElementById('kind').value=s.kind;
+    document.getElementById('enabled').checked=!!s.enabled;
+    document.getElementById('rightsConfirm').checked=false;
+    document.getElementById('cancelEdit').style.display='';
+    window.scrollTo(0,0);
+  }));
+  row.appendChild(mk('删除','del',function(){
+    if(!confirm('确定删除「'+s.name+'」及其全部目录条目？删后可重新导入。此确认不可批量误点。')) return;
+    if(!confirm('再次确认：真的删除「'+s.name+'」？')) return;
+    api('/api/admin/sources/'+s.id,{method:'DELETE'}).then(loadAll).catch(function(e){ showErr(e.message); });
+  }));
+  d.appendChild(row);
+  return d;
+}
+function loadAll(){
+  showErr('');
+  api('/api/admin/stats').then(function(d){
+    document.getElementById('stItems').textContent=d.items;
+    document.getElementById('stSources').textContent=d.sources;
+    document.getElementById('stEnabled').textContent='启用 '+d.enabled_sources+' 个';
+    document.getElementById('stTypes').textContent=d.types;
+  }).catch(function(){});
+  api('/api/admin/sources').then(function(d){
+    var box=document.getElementById('sources'); box.textContent='';
+    (d.sources||[]).forEach(function(s){ box.appendChild(sourceCard(s)); });
+    if(!(d.sources||[]).length) box.textContent='暂无来源，请先新增或导入 CSV。';
+  }).catch(function(){});
+  api('/api/admin/sync-logs?limit=15').then(function(d){
+    var lines=(d.logs||[]).map(function(l){ return '#'+l.id+' 来源'+l.source_id+' '+l.status+' 拉取'+l.fetched+' 入库'+l.upserted+' 页数'+l.pages+' '+(l.finished_at||'')+(l.error?' | '+l.error:''); });
+    document.getElementById('logs').textContent=lines.length?lines.join('\\n'):'暂无日志';
+  }).catch(function(){});
+  loadSub();
+}
+document.getElementById('reload').addEventListener('click',loadAll);
+document.getElementById('syncAll').addEventListener('click',function(){
+  document.getElementById('syncMsg').textContent='同步全部启用源中，请稍等…';
+  api('/api/admin/sync-all?wait=1&pages=2',{method:'POST'}).then(function(){ document.getElementById('syncMsg').textContent='同步全部完成'; loadAll(); }).catch(function(e){ showErr(e.message); });
+});
+document.getElementById('cancelEdit').addEventListener('click',function(){
+  document.getElementById('editId').value=''; document.getElementById('name').value=''; document.getElementById('api_url').value='';
+  document.getElementById('rightsConfirm').checked=false;
+  document.getElementById('cancelEdit').style.display='none';
+});
+document.getElementById('saveSrc').addEventListener('click',function(){
+  var id=document.getElementById('editId').value;
+  var body={name:document.getElementById('name').value.trim(), api_url:document.getElementById('api_url').value.trim(), kind:document.getElementById('kind').value, enabled:document.getElementById('enabled').checked?1:0, rights_confirmed:document.getElementById('rightsConfirm').checked};
+  var p=id?api('/api/admin/sources/'+id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}):api('/api/admin/sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  p.then(function(){ document.getElementById('cancelEdit').click(); loadAll(); }).catch(function(e){ showErr(e.message); });
+});
+document.getElementById('csvFile').addEventListener('change',function(ev){
+  var f=ev.target.files&&ev.target.files[0]; if(!f) return;
+  var rd=new FileReader();
+  rd.onload=function(){ document.getElementById('csvText').value=String(rd.result||''); };
+  rd.readAsText(f,'UTF-8');
+});
+document.getElementById('importCsv').addEventListener('click',function(){
+  var txt=document.getElementById('csvText').value;
+  if(!txt.trim()){ showErr('请先粘贴 CSV 或选择 .csv 文件'); return; }
+  api('/api/admin/import-csv',{method:'POST',headers:{'Content-Type':'text/plain; charset=utf-8'},body:txt}).then(function(d){
+    document.getElementById('csvResult').textContent=JSON.stringify(d,null,2);
+    loadAll();
+  }).catch(function(e){ showErr(e.message); });
+});
+loadAll();
+</script></body></html>`;
+}
+
+// ---------- 路由（页面先鉴权；壳接口只认订阅令牌或网页会话，无访客模式）----------
+async function reqLogin(req, url) {
+  const nextRaw = url.searchParams.get("next") || "/";
+  const next = (nextRaw.startsWith("/") && !nextRaw.startsWith("//")) ? nextRaw : "/";
+  return new Response(null, { status: 302, headers: { Location: "/login?next=" + encodeURIComponent(next), "X-Robots-Tag": "noindex, nofollow" } });
+}
+async function handleLogin(req, env) {
+  if (!env || !env.ADMIN_TOKEN) return json({ error: "ADMIN_TOKEN 未配置：请先在 Cloudflare Worker 设置里加 secret（见 README）" }, 503);
+  requireDb(env);
+  const body = await readJsonBody(req);
+  const token = str(body.token || body.password || "").trim();
+  const ip = clientIp(req);
+  if (await loginRateLimited(env, ip)) return json({ error: "输错太多次了，请等几分钟再试" }, 429);
+  if (!token || !timingSafeEqual(token, String(env.ADMIN_TOKEN))) {
+    await loginRecordFail(env, ip);
+    return json({ error: "口令不对" }, 401);
+  }
+  await loginClearFails(env, ip);
+  return new Response(JSON.stringify({ ok: true }), {
+    status: 200,
+    headers: { "Content-Type": "application/json; charset=utf-8", "X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store", "Set-Cookie": await makeSessionCookie(env) },
+  });
+}
+async function handleRequest(req, env, ctx) {
+  const url = new URL(req.url);
+  const path = url.pathname;
+  const method = req.method.toUpperCase();
+
+  if (path === "/health") {
+    return json({ ok: true, service: "zxys-collect", site: SITE_NAME, time: new Date().toISOString(), db: !!(env && env.DB) });
+  }
+  if (path === "/robots.txt" && method === "GET") {
+    return new Response("User-agent: *\nDisallow: /\n", { headers: { "Content-Type": "text/plain; charset=utf-8", "X-Robots-Tag": "noindex, nofollow" } });
+  }
+  if (path === "/login" && method === "GET") {
+    if (await hasValidSession(env, req)) return new Response(null, { status: 302, headers: { Location: "/", "X-Robots-Tag": "noindex, nofollow" } });
+    return html(loginPage());
+  }
+  if (path === "/api/auth/login" && method === "POST") {
+    try { return await handleLogin(req, env); } catch (e) { return json({ error: (e && e.message) || String(e) }, 500); }
+  }
+  if (path === "/api/auth/logout" && method === "POST") {
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json; charset=utf-8", "X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store", "Set-Cookie": "zxys_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure" },
+    });
+  }
+
+  if (path === "/api/admin/import-csv" && method === "POST") {
+    try { return await handleCsvImport(env, req); } catch (e) { return json({ error: (e && e.message) || String(e) }, 500); }
+  }
+  if (path.startsWith("/api/admin/")) {
+    try { return await handleAdmin(env, req, url, ctx); } catch (e) { return json({ error: (e && e.message) || String(e) }, 500); }
+  }
+
+  if (path === "/" || path === "/index.html") {
+    if (!(await hasValidSession(env, req))) return reqLogin(req, url);
+    return html(frontPage());
+  }
+  if (path === "/admin" || path === "/admin/") {
+    if (!(await hasValidSession(env, req))) return reqLogin(req, url);
+    return html(adminPage());
+  }
+
+  const isCmsPath =
+    path.startsWith("/api.php/provide/vod") ||
+    path === "/api/vod" || path === "/api/catalog" ||
+    url.searchParams.has("ac");
+  if (isCmsPath && (method === "GET" || method === "HEAD")) {
+    const auth = await cmsAuth(env, req, url);
+    if (!auth.ok) return json({ code: 0, msg: auth.msg, list: [] }, auth.status);
+    try { return await handleCms(env, url); } catch (e) { return json({ code: 0, msg: (e && e.message) || String(e), list: [] }, 500); }
+  }
+  return json({ error: "not found: " + path }, 404);
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    return handleRequest(req, env, ctx);
+  },
+  async scheduled(event, env, ctx) {
+    const run = (async () => {
+      try {
+        requireDb(env);
+        await syncCronBatch(env);
+      } catch (e) {
+        console.error("zxys-collect scheduled sync failed", e && e.message ? e.message : e);
+      }
+    })();
+    if (ctx && ctx.waitUntil) ctx.waitUntil(run);
+    else await run;
+  },
+};

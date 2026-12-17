@@ -1,0 +1,19 @@
+# zxys-collect —— Cloudflare Worker + D1
+# 上线前必须把 database_id 换成你自己 D1 数据库的真实 ID（建库步骤见 README）。
+# 绑定名固定为 DB，代码里只认这个名字。
+name = "zxys-collect"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+[triggers]
+# 每 30 分钟增量同步一轮（每源每轮默认拉 2 页，见代码 scheduled）
+crons = ["*/30 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "zxys-collect"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# 不要在这里写 ADMIN_TOKEN。口令只放 Worker secret（见 README 第 3 步）。

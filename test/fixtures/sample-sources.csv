@@ -1,0 +1,6 @@
+序号,资源名称,类型,地址,状态
+1,示例标准源,VOD,http://127.0.0.1:8788/api.php/provide/vod/(http://127.0.0.1:8788/api.php/provide/vod/),开启
+2,示例标准源重复行,VOD,http://127.0.0.1:8788/api.php/provide/vod/,开启
+3,示例变体源,VOD,http://127.0.0.1:8788/xinlangapi.php/provide/vod/（http://127.0.0.1:8788/xinlangapi.php/provide/vod/）,开启
+4,示例占位行,VOD,（地址未完全显示，需补充完整）,开启
+5,示例非标准源,VOD,http://127.0.0.1:8788/api/json（http://127.0.0.1:8788/api/json）,开启

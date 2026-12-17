@@ -1,0 +1,106 @@
+// 本地测试用的假上游（虚构数据，不代表任何真实站点）
+// 启动：npm run mock   （端口 8788）
+// 路径：
+//   /api.php/provide/vod/        标准 MacCMS provide 形状
+//   /xinlangapi.php/provide/vod/ 变体形状（同参数兼容性测试）
+//   /inc/api_mac10.php/          变体形状
+//   /generic-list.json           通用 JSON 数组
+//   /api/json                    非标准接口形状（应被标 unsupported，不走 MacCMS 解析）
+import http from "node:http";
+
+const PORT = 8788;
+
+function makeItem(id, extra = {}) {
+  return {
+    vod_id: id,
+    vod_name: "测试片目" + id,
+    vod_sub: "虚构副标题" + id,
+    type_id: id % 2 === 0 ? 2 : 1,
+    type_name: id % 2 === 0 ? "电视剧" : "电影",
+    vod_pic: "https://example.com/poster" + id + ".jpg",
+    vod_remarks: "HD",
+    vod_year: "2026",
+    vod_area: "测试地区",
+    vod_lang: "国语",
+    vod_actor: "测试演员甲/乙",
+    vod_director: "测试导演",
+    vod_content: "这是一条本地测试用的虚构简介，不对应任何真实影片。",
+    vod_play_from: "测试线路",
+    vod_play_url: "第1集$https://example.com/video" + id + "-1.m3u8#第2集$https://example.com/video" + id + "-2.m3u8",
+    vod_down_from: "",
+    vod_down_url: "",
+    vod_time: "2026-12-01 10:00:00",
+    ...extra,
+  };
+}
+
+// 分页：每页 2 条，第 2 页含一条 101 的更新（测去重 upsert）
+const PAGES = {
+  1: [makeItem(101), makeItem(102)],
+  2: [makeItem(103), makeItem(101, { vod_remarks: "更新HD", vod_time: "2026-12-17 09:00:00" })],
+  3: [makeItem(104), makeItem(105)],
+};
+const PAGECOUNT = 3;
+const ALL = [makeItem(101), makeItem(102), makeItem(103), makeItem(104), makeItem(105)];
+
+function sendJson(res, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(body);
+}
+
+const server = http.createServer((req, res) => {
+  const u = new URL(req.url, "http://127.0.0.1:8788");
+  console.log("MOCK_REQ " + u.pathname + u.search);
+  const path = u.pathname.toLowerCase();
+  const isProvide =
+    path.includes("/api.php/provide/vod") ||
+    path.includes("xinlangapi.php/provide/vod") ||
+    path.includes("api_mac10.php");
+
+  if (isProvide) {
+    const ac = (u.searchParams.get("ac") || "videolist").toLowerCase();
+    if (ac === "list") {
+      return sendJson(res, {
+        code: 1, page: 1, pagecount: 1, limit: 20, total: ALL.length,
+        class: [
+          { type_id: 1, type_name: "电影", type_pid: 0 },
+          { type_id: 2, type_name: "电视剧", type_pid: 0 },
+        ],
+        list: PAGES[1],
+      });
+    }
+    if (ac === "detail") {
+      const ids = (u.searchParams.get("ids") || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const list = ALL.filter((it) => ids.includes(String(it.vod_id)));
+      return sendJson(res, { code: 1, list });
+    }
+    const pg = parseInt(u.searchParams.get("pg") || "1", 10) || 1;
+    return sendJson(res, {
+      code: 1, msg: "", page: pg, pagecount: PAGECOUNT, limit: 2, total: 5,
+      list: PAGES[pg] || [],
+    });
+  }
+
+  if (path.includes("generic-list")) {
+    const pg = parseInt(u.searchParams.get("pg") || u.searchParams.get("page") || "1", 10) || 1;
+    const all = ALL.map((it) => ({ id: it.vod_id, name: it.vod_name, type_name: it.type_name, year: it.vod_year, pic: it.vod_pic, play_url: it.vod_play_url, play_from: it.vod_play_from }));
+    return sendJson(res, { list: all.slice((pg - 1) * 2, pg * 2), pagecount: 3 });
+  }
+
+  if (path.includes("/api/json")) {
+    return sendJson(res, { code: 0, msg: "nonstandard shape", data: [{ foo: "bar" }] });
+  }
+
+  if (path.includes("redir-private")) {
+    res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+    return res.end();
+  }
+
+  res.writeHead(404, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ error: "mock 404" }));
+});
+
+server.listen(PORT, "127.0.0.1", () => {
+  console.log("mock upstream listening on http://127.0.0.1:" + PORT);
+});
