@@ -1,20 +1,20 @@
 # zxys-collect（个人影视目录）
 
-个人自用的影视目录采集站：定时从**你自行配置且有权使用的接口**拉取目录元数据（片名、海报、分类、年份、简介、线路与集数地址等字段），去重存入 Cloudflare D1，再输出与播放器壳 [zxys-multiplatform](https://github.com/as836000/zxys-multiplatform) 兼容的 MacCMS provide 接口。壳里导入本站带令牌的地址即可浏览搜索播放。
+个人自用的影视目录采集站，代码仓库公开、欢迎 Fork 后按下面「部署」在自己账号里部署一份：定时从**你自行配置且有权使用的接口**拉取目录元数据（片名、海报、分类、年份、简介、线路与集数地址等字段），去重存入 Cloudflare D1，再输出与播放器壳 [zxys-multiplatform](https://github.com/as836000/zxys-multiplatform) 兼容的 MacCMS provide 接口。壳里导入本站带令牌的地址即可浏览搜索播放。
 
 ## 边界（必须知道的红线）
 
 - **只存元数据和接口返回的地址字段，不下载、不托管、不代理任何视频文件**；播放由播放器壳按地址完成，海报不经 Worker 代理（浏览器直连上游地址，失败显示占位）。
-- **个人自用，不对外公开**：全站登录保护（网页口令会话 + 壳订阅令牌），没有注册、访客浏览、分享链接；页面带 `noindex/nofollow` 与 `X-Robots-Tag: noindex`，不生成公开 sitemap，`robots.txt` 全站拒绝。
+- **部署出的实例个人自用、不对外开放浏览**（代码公开不等于实例公开）：全站登录保护（网页口令会话 + 壳订阅令牌），没有注册、访客浏览、分享链接；页面带 `noindex/nofollow` 与 `X-Robots-Tag: noindex`，不生成公开 sitemap，`robots.txt` 全站拒绝。
 - **只接你有权使用的采集接口**；不绕过登录、付费墙或 DRM，不抓网页正文里的视频流。新增源须在后台勾选权利确认并留痕。
 - **零内置第三方源**：仓库不带任何真实源种子、不带你的 CSV 原件、不带同步数据、不带任何口令。你的收藏表只在部署后登录后台自己导入。
 - 直播 v1 只预留类型位（`kind=live` + 后台空状态页），不内置来路不明的节目流、不做代理转发；等站长提供旧直播订阅样例（m3u/txt）并对齐壳的直播导入格式后再做。
-- 同步守源站规则：可识别 UA、限速退避、单源顺序拉取、Cron 分片错峰；页面底部与后台设置预留权利方投诉/下架联系（部署时填真实邮箱），违规源后台停用即下架。
+- 同步守源站规则：可识别 UA、限速退避、单源顺序拉取、Cron 分片错峰；页面底部与后台设置预留下架联系入口（投诉邮箱可选填，留空显示占位提示），违规源后台停用即下架。
 
 ## 架构
 
 ```text
-GitHub private 仓库（代码 src/index.js 单文件 Worker、migrations、README、本地测试）
+GitHub 公开仓库（代码 src/index.js 单文件 Worker、migrations、README、本地测试；Fork 后在自己账号部署）
         │  Cloudflare Workers Builds 连仓自动部署（授权须账号本人操作）
         ▼
 Cloudflare Worker（一个 Worker 全部路由）
@@ -89,15 +89,47 @@ curl "https://your-worker.example.com/api.php/provide/vod/?ac=detail&ids=1:101&t
 - Cron 每 30 分钟一轮，但**分片轮转**：每轮按时间片取 10 个启用源顺序同步（2 页/源 = 20 子请求，低于 50 上限），36 个源约 4 轮（约 2 小时）覆盖完，避免 36 源齐射。
 - 写入量：36 源 × 2 页 × 约 20 条 ×（48 轮 ÷ 4 轮覆盖 ≈ 12 次/日/源）≈ 17k 行/日量级（以实际页大小为准），远离 10 万上限；上线后看 D1 指标再调。
 
-## 上线步骤（Cloudflare 部分须账号本人操作）
+## 部署（两种方式任选，Cloudflare 部分须账号本人操作）
 
-1. 在 GitHub 建 **private** 仓库 `zxys-collect` 并推送本目录代码（保持 private；`wrangler.toml` 里 `database_id` 还是占位零值这一步先不改）。
-2. Cloudflare 控制台建 D1 数据库 `zxys-collect`，把真实 `database_id` 填进仓库 `wrangler.toml` 提交（只填 ID，不填任何口令）。
-3. Workers Builds 连接这个 GitHub 仓库并授权部署（保持默认构建/部署命令；`wrangler.toml` 已配好入口与 Cron）。
-4. 给 Worker 加 secret：`ADMIN_TOKEN` = 自己起的长口令（不要写进仓库/聊天）。
-5. 在 `src/index.js` 顶部把 `COMPLAINT_EMAIL` 填成真实投诉联系邮箱并提交（留空只显示占位提示）。
-6. 确认 Cron 触发器 `*/30 * * * *` 生效。Cloudflare Access 可选附加（见方案文档），应用自身登录+令牌必须独立可用。
-7. 部署后打开站点 -> 登录页输口令 -> 后台「我的订阅」生成令牌并复制导入地址 -> 导入你的 CSV -> 先手动同步 1 个标准源小页验证 -> 壳里导入带令牌地址验浏览/搜索/播一集。
+代码仓库已公开，**任何人都可以 Fork 到自己账号后部署一份属于自己的实例**：数据存在你自己的 D1、口令（`ADMIN_TOKEN`）和订阅令牌都由你自己生成，仓库里不含任何真实源、目录数据或口令。两种方式都要先准备好你自己的 Cloudflare 账号和 D1 数据库，可以按下面任一方式部署，部署后的登录、同步、订阅流程完全一致。
+
+### 共通准备（两种方式都要做）
+
+1. 先有代码：作者仓库直接用，或在 GitHub 点 **Fork** 到自己账号（方式 A 连自己 Fork 的仓库；方式 B 克隆自己的 Fork 或直接克隆本仓库，二选一）。
+2. 在自己的 Cloudflare 建 D1 数据库 `zxys-collect`，把它的真实 `database_id` 填进仓库 `wrangler.toml` 里 `database_id = "00000000-0000-0000-0000-000000000000"` 这一行（替换掉占位零值，只填 ID，不填任何口令），然后提交回你自己的仓库（方式 B 本地同样要改这一行再部署）。
+3. `ADMIN_TOKEN` 自己起一个长口令，只存在 Worker secret 里，不要写进仓库、代码或聊天。
+4. 投诉/联系邮箱 `COMPLAINT_EMAIL` 在 `src/index.js` 顶部，默认留空即可（留空只显示占位提示）；愿意公开联系方式再填，不填不影响运行。
+
+### 方式 A：在 Cloudflare 连 GitHub 自动部署（推荐，最省事）
+
+1. 按「共通准备」Fork 仓库，在你自己的 Fork 里填好真实 `database_id` 并提交。
+2. Cloudflare 控制台 -> Workers & Pages -> 新建/导入仓库，连接 GitHub 并选择你 Fork 的那个仓库授权部署（构建与部署命令保持默认；`wrangler.toml` 已配好入口 `src/index.js`、D1 绑定名 `DB` 和 Cron `*/30 * * * *`）。
+3. 在该 Worker 的设置里加 secret：`ADMIN_TOKEN` = 你自己起的长口令。加完如未自动生效，重新部署一次。
+4. 部署完成后打开站点先验活（清单见本节末）；若 D1 里还没有表（`sources` / `items` 等），在本地仓库目录执行一次 `npx wrangler d1 migrations apply zxys-collect --remote` 补建表，再刷新站点。
+5. 以后更新代码：往自己的 Fork 推提交，Cloudflare 自动重新部署；同步回上游更新可先在自己 Fork 里点 Sync fork 再推。
+
+### 方式 B：本地用 Wrangler CLI 部署
+
+```bash
+git clone https://github.com/<你的用户名>/zxys-collect.git   # 或克隆本仓库到本地改
+cd zxys-collect
+npm install
+npx wrangler login                                     # 浏览器里登录你自己的 Cloudflare
+npx wrangler d1 create zxys-collect                    # 已建过可跳过，记下返回的 database_id
+# 把返回的 database_id 填进 wrangler.toml 的 database_id 一行（替换占位零值）
+npx wrangler d1 migrations apply zxys-collect --remote # 把表结构建到你的 D1
+npx wrangler secret put ADMIN_TOKEN                    # 交互输入你自己的长口令，别写进文件
+npm run dry-run                                        # 可选：打包干跑一遍确认无误
+npx wrangler deploy                                    # 正式部署
+```
+
+部署后如需改口令：`npx wrangler secret put ADMIN_TOKEN` 重新设置一遍即可。
+
+### 部署后共同收尾（两种方式一样）
+
+6. 确认 Cron 触发器 `*/30 * * * *` 生效（Worker 设置里可见）。Cloudflare Access 可选附加，应用自身登录+令牌必须独立可用。
+7. 可选：给 Worker 绑定自己的自定义域名（Cloudflare 控制台 Worker 页的域名/路由设置里加）。部分网络下 `workers.dev` 默认域名可能连不上或超时，绑定自定义域名通常更稳，壳里也填自定义域名地址。
+8. 部署后打开站点 -> 登录页输口令 -> 后台「我的订阅」生成令牌并复制导入地址 -> 后台导入你自己的 CSV（你的源只导进你自己的后台，不要提交回仓库）-> 先手动同步 1 个标准源小页验证 -> 壳里导入带令牌地址验浏览/搜索/播一集。
 
 上线后验活清单：`/health` 返回 ok 且 `db:true`；未登录访问 `/` 跳登录；登录后前台能搜到条目；后台概览数字与源数对得上；`ac=list` 有分类；`ac=videolist&wd=…&tk=…` 有结果；`ac=detail&ids=<任一vod_id>&tk=…` 有播放字段；壳内导入播放一集成功；Cron 到点 `sync_logs` 新增且各源状态正常。**没有真实可访问地址前，不要宣称已上线。**
 
@@ -117,8 +149,8 @@ npm run dry-run                   # wrangler 打包干跑验证
 
 ## 合规与仓库卫生
 
-- 仓库保持 **private** 起步；不 commit 原始 CSV、同步得到的目录数据、`ADMIN_TOKEN` 或任何凭据。公开前须做脱敏与合规复查（见方案文档）。提交前自查示例：
+- 代码仓库已公开：里面只有代码和虚构测试数据，零内置源。Fork 后部署的实例数据只存你自己的 D1；不 commit 原始 CSV、同步得到的目录数据、`ADMIN_TOKEN` 或任何凭据。改自己 Fork 前先按下面自查：
   `grep -RInE "<你的原始CSV文件名>|<任一真实源名>|<本地测试口令前缀>|<你的邮箱本地部分>" --exclude-dir=node_modules --exclude-dir=.wrangler --exclude=.dev.vars .`（尖括号里的内容在本地替换成真实值再跑，不要把真实值写回仓库）
   期望无命中（`.dev.vars.example` 只有占位符）。
-- 平台规则逐条对照（GitHub ToS/AUP、Cloudflare Self-Serve Agreement/abuse 口径）、官方链接与核对日期、未知项与降级设计，见随附方案文档合规章节。个人非公开使用只降低分发风险，不豁免既有红线；不要宣称已通过平台审核。
+- 平台规则逐条对照（GitHub ToS/AUP、Cloudflare Self-Serve Agreement/abuse 口径）、官方链接与核对日期、未知项与降级设计，见随附方案文档合规章节。部署实例只供个人自用、低风险使用不豁免既有红线；不要宣称已通过平台审核。
 - 站名常量在 `src/index.js` 顶部 `SITE_NAME`（默认「个人影视目录」），改名只改这一处。
