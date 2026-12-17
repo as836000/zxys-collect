@@ -42,6 +42,12 @@ const PAGES = {
 };
 const PAGECOUNT = 3;
 const ALL = [makeItem(101), makeItem(102), makeItem(103), makeItem(104), makeItem(105)];
+// 只在上游、同步分页采不到的条目（测搜索透传/详情兜底/成人过滤）
+const EXTRA = [
+  makeItem(201, { vod_name: "上游独有剧", vod_sub: "同步采不到" }),
+  makeItem(203, { vod_name: "详情兜底剧", vod_sub: "本地没有" }),
+  makeItem(204, { vod_name: "上游独有剧成人版", type_id: 9, type_name: "成人" }),
+];
 
 function sendJson(res, obj) {
   const body = JSON.stringify(obj);
@@ -72,8 +78,13 @@ const server = http.createServer((req, res) => {
     }
     if (ac === "detail") {
       const ids = (u.searchParams.get("ids") || "").split(",").map((s) => s.trim()).filter(Boolean);
-      const list = ALL.filter((it) => ids.includes(String(it.vod_id)));
+      const list = [...ALL, ...EXTRA].filter((it) => ids.includes(String(it.vod_id)));
       return sendJson(res, { code: 1, list });
+    }
+    const wd = (u.searchParams.get("wd") || "").trim();
+    if (wd) {
+      const list = [...ALL, ...EXTRA].filter((it) => it.vod_name.includes(wd));
+      return sendJson(res, { code: 1, msg: "", page: 1, pagecount: 1, limit: 20, total: list.length, list });
     }
     const pg = parseInt(u.searchParams.get("pg") || "1", 10) || 1;
     return sendJson(res, {

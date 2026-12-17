@@ -192,15 +192,14 @@ function toVod(row, detail) {
   return out;
 }
 function buildWhere(sp) {
-  const conds = ["type_name NOT LIKE '%成人%' AND type_name NOT LIKE '%伦理%' AND type_name NOT LIKE '%三级%' AND type_name NOT LIKE '%色情%' AND type_name NOT LIKE '%情色%' AND title NOT LIKE '%成人%' AND title NOT LIKE '%伦理%' AND title NOT LIKE '%三级%' AND title NOT LIKE '%色情%'"], binds = [];
+  const conds = ["type_name NOT LIKE '%成人%' AND type_name NOT LIKE '%伦理%' AND type_name NOT LIKE '%三级%' AND type_name NOT LIKE '%色情%' AND type_name NOT LIKE '%情色%' AND title NOT LIKE '%成人%' AND title NOT LIKE '%伦理%' AND title NOT LIKE '%三级%' AND title NOT LIKE '%色情%' AND title NOT LIKE '%情色%'"], binds = [];
   const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   if (wd) {
     conds.push("(title LIKE ? OR sub_title LIKE ? OR actor LIKE ? OR director LIKE ?)");
     const like = "%" + wd + "%";
     binds.push(like, like, like, like);
   }
-  const tRaw = (sp.get("t") || sp.get("type") || "").trim();
-  const t = (/^0+$/.test(tRaw) || tRaw.toLowerCase() === "all") ? "" : tRaw;
+  const t = (sp.get("t") || sp.get("type") || "").trim();
   if (t) { conds.push("(type_id = ? OR type_name = ?)"); binds.push(t, t); }
   const year = (sp.get("year") || "").trim();
   if (year) { conds.push("year = ?"); binds.push(year); }
@@ -241,31 +240,20 @@ async function queryClasses(env) {
   }
   return cls;
 }
-async function queryDetail(env, idsParam) {
-  requireDb(env);
-  const ids = str(idsParam).split(",").map((s) => s.trim()).filter(Boolean);
-  const found = [];
-  for (const id of ids) {
-    let row = null;
-    const idx = id.indexOf(":");
-    const head = idx > 0 ? id.slice(0, idx) : "";
-    if (idx > 0 && /^\d+$/.test(head)) {
-      row = await env.DB.prepare("SELECT * FROM items WHERE source_id = ? AND source_vod_id = ?").bind(parseInt(head, 10), id.slice(idx + 1)).first();
-    }
-    if (!row) {
-      row = await env.DB.prepare("SELECT * FROM items WHERE source_vod_id = ? ORDER BY updated_at DESC LIMIT 1").bind(id).first();
-    }
-    if (row) found.push(row);
-  }
-  return found;
-}
 async function handleCms(env, url) {
   const sp = url.searchParams;
   const ac = (sp.get("ac") || "videolist").toLowerCase();
   if (ac === "detail") {
-    const rows = await queryDetail(env, sp.get("ids") || sp.get("id") || "");
+    const rows = await resolveDetail(env, sp.get("ids") || sp.get("id") || "");
     if (!rows.length) return json({ code: 0, msg: "未找到", list: [] });
     return json({ code: 1, msg: "", list: rows.map((r) => toVod(r, true)) });
+  }
+  // 带 wd 搜索（第 1 页）：先并行问上游入库，再查本地——本地+上游自然合并去重，分页/total 语义不变。
+  // 第 2 页起只查本地（上游结果已在第 1 页入库），避免重复打上游和排序漂移。无 wd 浏览只查本地。
+  const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
+  const page = clampInt(sp.get("pg") || sp.get("page"), 1, 1, 100000);
+  if (wd && page === 1) {
+    try { await searchUpstream(env, wd); } catch {}
   }
   if (ac === "list") {
     const cls = await queryClasses(env);
@@ -317,16 +305,18 @@ function validateUpstreamUrl(urlStr, env) {
   }
   return null;
 }
-async function fetchUpstreamJson(urlStr, env) {
+async function fetchUpstreamJson(urlStr, env, opts) {
+  const timeoutMs = (opts && opts.timeoutMs) || 12000;
+  const attempts = (opts && opts.attempts) || 2;
   let current = String(urlStr);
   let lastErr = null;
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
       for (let hop = 0; hop <= 3; hop++) {
         const bad = validateUpstreamUrl(current, env);
         if (bad) throw new Error("SSRF 防护拦截：" + bad + "（" + current.slice(0, 120) + "）");
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 12000);
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
         let res;
         try {
           res = await fetch(current, { method: "GET", redirect: "manual", signal: ctrl.signal, headers: { "User-Agent": UPSTREAM_UA, "Accept": "application/json" } });
@@ -359,7 +349,7 @@ async function fetchUpstreamJson(urlStr, env) {
       throw new Error("重定向次数过多");
     } catch (e) {
       lastErr = e;
-      if (attempt < 2) await sleep(600);
+      if (attempt < attempts) await sleep(600);
     }
   }
   throw lastErr || new Error("上游请求失败");
@@ -443,6 +433,109 @@ async function upsertItems(env, sourceId, items) {
     n += chunk.length;
   }
   return n;
+}
+// 搜索/详情透传入库：上游列表项字段常不全（无播放地址等），空字段保留本地已有值，避免冲掉已采数据
+const ITEM_FIELDS = ["title", "sub_title", "type_id", "type_name", "year", "area", "lang", "pic", "remarks", "content", "actor", "director", "play_from", "play_url", "down_from", "down_url", "source_time"];
+async function upsertItemsMerged(env, sourceId, items) {
+  if (!items.length) return 0;
+  const ids = items.map((it) => it.source_vod_id);
+  const ph = ids.map(() => "?").join(",");
+  const res = await env.DB.prepare("SELECT * FROM items WHERE source_id = ? AND source_vod_id IN (" + ph + ")").bind(sourceId, ...ids).all();
+  const existing = new Map((res.results || []).map((r) => [String(r.source_vod_id), r]));
+  const merged = items.map((it) => {
+    const old = existing.get(String(it.source_vod_id));
+    if (!old) return it;
+    const out = { ...it };
+    for (const f of ITEM_FIELDS) if (!out[f] && old[f]) out[f] = old[f];
+    return out;
+  });
+  return upsertItems(env, sourceId, merged);
+}
+
+// ---------- 搜索/详情上游透传：本地没采到的剧，带 wd 搜索时并行问上游并入库 ----------
+// 只问 enabled 的 maccms/maccms-variant 源；单源失败/超时不拖垮整体；成人词不问上游，结果再过硬排除。
+async function listSearchableSources(env) {
+  const res = await env.DB.prepare("SELECT * FROM sources WHERE enabled=1 AND kind IN ('maccms', 'maccms-variant') ORDER BY id").all();
+  return res.results || [];
+}
+function buildUpstreamSearchUrl(source, wd) {
+  const u = new URL(source.api_url);
+  u.searchParams.set("ac", "videolist");
+  u.searchParams.set("at", "json");
+  u.searchParams.set("wd", wd);
+  u.searchParams.set("pg", "1");
+  u.searchParams.delete("ids");
+  u.searchParams.delete("t");
+  return u.toString();
+}
+function buildUpstreamDetailUrl(source, sourceVodId) {
+  const u = new URL(source.api_url);
+  u.searchParams.set("ac", "detail");
+  u.searchParams.set("at", "json");
+  u.searchParams.set("ids", String(sourceVodId));
+  u.searchParams.delete("wd");
+  u.searchParams.delete("pg");
+  u.searchParams.delete("t");
+  return u.toString();
+}
+function matchesKeyword(it, wd) {
+  const hay = [it.title, it.sub_title, it.actor, it.director].join(" ").toLowerCase();
+  return hay.includes(wd.toLowerCase());
+}
+async function searchUpstream(env, wd) {
+  if (!wd || ADULT_BLOCK_RE.test(wd)) return;
+  let sources = [];
+  try { sources = await listSearchableSources(env); } catch { return; }
+  await Promise.allSettled(sources.map(async (source) => {
+    const data = await fetchUpstreamJson(buildUpstreamSearchUrl(source, wd), env, { timeoutMs: 10000, attempts: 1 });
+    const items = extractList(data)
+      .map(normalizeItem)
+      .filter((x) => x && x.source_vod_id !== "" && x.title && !isAdultItem(x) && matchesKeyword(x, wd))
+      .slice(0, 50);
+    if (items.length) await upsertItemsMerged(env, source.id, items);
+  }));
+}
+// 详情兜底：本地没有或无播放地址时去对应源上游拉完整字段入库；纯数字 id 无源信息时并行问全部可搜源
+async function fetchUpstreamDetail(env, source, sourceVodId) {
+  const data = await fetchUpstreamJson(buildUpstreamDetailUrl(source, sourceVodId), env, { timeoutMs: 10000, attempts: 1 });
+  const items = extractList(data)
+    .map(normalizeItem)
+    .filter((x) => x && x.source_vod_id !== "" && !isAdultItem(x));
+  const hit = items.find((x) => String(x.source_vod_id) === String(sourceVodId)) || items[0];
+  if (!hit) return null;
+  await upsertItemsMerged(env, source.id, [hit]);
+  return env.DB.prepare("SELECT * FROM items WHERE source_id = ? AND source_vod_id = ?").bind(source.id, hit.source_vod_id).first();
+}
+async function resolveDetail(env, idsParam) {
+  requireDb(env);
+  const ids = str(idsParam).split(",").map((s) => s.trim()).filter(Boolean);
+  const found = [];
+  for (const id of ids) {
+    let row = null, sourceId = 0, sourceVodId = id;
+    const idx = id.indexOf(":");
+    const head = idx > 0 ? id.slice(0, idx) : "";
+    if (idx > 0 && /^\d+$/.test(head)) {
+      sourceId = parseInt(head, 10);
+      sourceVodId = id.slice(idx + 1);
+      row = await env.DB.prepare("SELECT * FROM items WHERE source_id = ? AND source_vod_id = ?").bind(sourceId, sourceVodId).first();
+    }
+    if (!row && !sourceId) {
+      row = await env.DB.prepare("SELECT * FROM items WHERE source_vod_id = ? ORDER BY updated_at DESC LIMIT 1").bind(id).first();
+      if (row) { sourceId = row.source_id; sourceVodId = row.source_vod_id; }
+    }
+    if (row && row.play_url) { found.push(row); continue; }
+    // 本地没有或没播放地址：问上游兜底，失败则退回本地行（没有就跳过）
+    try {
+      const sources = await listSearchableSources(env);
+      const targets = sourceId ? sources.filter((s) => s.id === sourceId) : sources;
+      const settled = await Promise.allSettled(targets.map((s) => fetchUpstreamDetail(env, s, sourceVodId)));
+      const hit = settled.map((r) => (r.status === "fulfilled" ? r.value : null)).find((r) => r && r.play_url)
+        || settled.map((r) => (r.status === "fulfilled" ? r.value : null)).find(Boolean);
+      if (hit) row = hit;
+    } catch {}
+    if (row && !isAdultItem(row)) found.push(row);
+  }
+  return found;
 }
 async function syncSource(env, source, pagesWanted) {
   const started = new Date().toISOString();

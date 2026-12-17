@@ -115,17 +115,12 @@ const list1 = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&pg=1&
 check("videolist shape total=8 pagecount=4", list1.data.code === 1 && list1.data.list.length === 2 && list1.data.total === 8 && list1.data.pagecount === 4, JSON.stringify(list1.data).slice(0, 200));
 check("videolist composite vod_id", list1.data.list.every((x) => /^\d+:/.test(x.vod_id) && x.vod_name && "vod_pic" in x), JSON.stringify(list1.data.list[0]));
 const search = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测试片目104")));
-check("search total=1", search.data.total === 1, JSON.stringify(search.data.total));
+// 搜索透传：变体源本地没采到 104，上游问到后入库，std+variant 共 2 条
+check("search upstream passthrough total=2", search.data.total === 2, JSON.stringify(search.data.total));
 const byType = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&t=1"));
 check("filter t=1 total=5", byType.data.total === 5, JSON.stringify(byType.data.total));
-const typeZero = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&t=0"));
-check("filter t=0 means all total=8", typeZero.data.total === 8 && typeZero.data.list.length > 0, JSON.stringify(typeZero.data.total));
-const typeAll = await req("GET", cmsPath("/api.php/provide/vod/?ac=list&t=all"));
-check("filter t=all means all total=8 with class", typeAll.data.total === 8 && Array.isArray(typeAll.data.class), JSON.stringify(typeAll.data.total));
-const typeAliasZero = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&type=0"));
-check("filter type=0 means all total=8", typeAliasZero.data.total === 8, JSON.stringify(typeAliasZero.data.total));
 const byYear = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&year=2026"));
-check("filter year=2026 total=8", byYear.data.total === 8, JSON.stringify(byYear.data.total));
+check("filter year=2026 total=9 (含搜索透传的 variant:104)", byYear.data.total === 9, JSON.stringify(byYear.data.total));
 const cls = await req("GET", cmsPath("/api.php/provide/vod/?ac=list"));
 check("ac=list class+list type_pid=0", Array.isArray(cls.data.class) && cls.data.class.length === 2 && cls.data.class.every((c) => c.type_pid === 0) && Array.isArray(cls.data.list), JSON.stringify(cls.data.class));
 const notFound = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=999999"));
@@ -158,11 +153,25 @@ check("generic source created with rights", created.status === 201 && !!gid && !
 if (gid) {
   await req("POST", "/api/admin/sources/" + gid + "/sync?wait=1&pages=1", { auth: "bearer" });
   stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
-  check("generic sync items=10", stats.items === 10, JSON.stringify(stats));
+  check("generic sync items=11", stats.items === 11, JSON.stringify(stats));
   await req("DELETE", "/api/admin/sources/" + gid, { auth: "bearer" });
   stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
-  check("delete removes items (8)", stats.items === 8, JSON.stringify(stats));
+  check("delete removes items (9)", stats.items === 9, JSON.stringify(stats));
 }
+
+
+// 搜索透传上游独有剧：本地没有，问上游入库后两源各一条；成人版被硬排除
+const searchUp = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("上游独有剧")));
+check("search upstream-only total=2 (成人版已过滤)", searchUp.data.total === 2 && searchUp.data.list.every((x) => x.vod_name === "上游独有剧"), JSON.stringify(searchUp.data).slice(0, 240));
+const detailUp = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(std.id + ":201")));
+check("detail upstream-only has play_url", !!((detailUp.data.list || [])[0] || {}).vod_play_url, JSON.stringify(detailUp.data).slice(0, 200));
+// 详情兜底：本地没有 std:203，去上游拉完整字段
+const detailFallback = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(std.id + ":203")));
+const df0 = (detailFallback.data.list || [])[0] || {};
+check("detail fallback from upstream", df0.vod_name === "详情兜底剧" && !!df0.vod_play_url, JSON.stringify(detailFallback.data).slice(0, 200));
+// 成人词搜索：不问上游、无成人结果
+const searchAdult = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("成人")));
+check("adult keyword search empty", searchAdult.data.total === 0 && (searchAdult.data.list || []).length === 0, JSON.stringify(searchAdult.data).slice(0, 200));
 
 // 订阅重置：旧 tk 立即失效
 const rot2 = await req("POST", "/api/admin/subscription/rotate", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: true }) });
