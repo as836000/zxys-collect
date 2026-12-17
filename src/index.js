@@ -23,6 +23,13 @@ const SESSION_TTL_SECONDS = 7 * 24 * 3600;
 const UPSTREAM_UA = "zxys-collect/0.1 (metadata-only catalog sync)";
 const MAX_UPSTREAM_BYTES = 2 * 1024 * 1024;
 const CRON_BATCH_SOURCES = 10;
+// 成人内容硬排除（站长规矩：小孩会看）：分类/标题/标签命中一律不入库，输出侧再兜底过滤
+const ADULT_BLOCK_RE = /(成人|伦理|三级|色情|情色)/;
+function isAdultItem(it) {
+  if (!it) return true;
+  const hay = [it.type_name, it.title, it.sub_title].join(" ");
+  return ADULT_BLOCK_RE.test(hay);
+}
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -185,7 +192,7 @@ function toVod(row, detail) {
   return out;
 }
 function buildWhere(sp) {
-  const conds = [], binds = [];
+  const conds = ["type_name NOT LIKE '%成人%' AND type_name NOT LIKE '%伦理%' AND type_name NOT LIKE '%三级%' AND type_name NOT LIKE '%色情%' AND type_name NOT LIKE '%情色%' AND title NOT LIKE '%成人%' AND title NOT LIKE '%伦理%' AND title NOT LIKE '%三级%' AND title NOT LIKE '%色情%'"], binds = [];
   const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   if (wd) {
     conds.push("(title LIKE ? OR sub_title LIKE ? OR actor LIKE ? OR director LIKE ?)");
@@ -461,7 +468,7 @@ async function syncSource(env, source, pagesWanted) {
       const data = await fetchUpstreamJson(buildUpstreamUrl(source, lastPage), env);
       const rawList = extractList(data);
       const pagecount = extractPagecount(data);
-      const items = rawList.map(normalizeItem).filter((x) => x && x.source_vod_id !== "");
+      const items = rawList.map(normalizeItem).filter((x) => x && x.source_vod_id !== "" && !isAdultItem(x));
       if (items.length) upserted += await upsertItems(env, source.id, items);
       fetched += rawList.length;
       pagesDone += 1;
