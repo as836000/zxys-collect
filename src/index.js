@@ -153,6 +153,23 @@ async function setSubHash(env, hash) {
     "INSERT INTO settings (key, value, updated_at) VALUES ('sub_token_hash', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')"
   ).bind(hash).run();
 }
+// ---------- 管理口令：后台可改成好记的，D1 只存 SHA-256 哈希；没改过认 ADMIN_TOKEN secret ----------
+async function getAdminPasswordRecord(env) {
+  try {
+    const row = await env.DB.prepare("SELECT value, updated_at FROM settings WHERE key='admin_password_hash'").first();
+    return row || null;
+  } catch { return null; }
+}
+async function setAdminPasswordHash(env, hash) {
+  await env.DB.prepare(
+    "INSERT INTO settings (key, value, updated_at) VALUES ('admin_password_hash', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')"
+  ).bind(hash).run();
+}
+async function verifyLoginPassword(env, token) {
+  const rec = await getAdminPasswordRecord(env);
+  if (rec && rec.value) return timingSafeEqual(await sha256hex(token), rec.value);
+  return timingSafeEqual(token, String(env.ADMIN_TOKEN));
+}
 async function cmsAuth(env, req, url) {
   if (await hasValidSession(env, req)) return { ok: true, via: "cookie" };
   const tk = (url.searchParams.get("tk") || url.searchParams.get("token") || "").trim();
@@ -678,6 +695,16 @@ async function handleAdmin(env, req, url, ctx) {
     return json({ ok: true, token_once: plain, import_url: importUrl, note: "请立即复制保存这条地址；刷新页面后不再显示明文，忘记只能重置。" });
   }
 
+  if (path === "/api/admin/password" && method === "POST") {
+    const body = await readJsonBody(req);
+    const pw = str(body.new_password || body.password || "").trim();
+    const pw2 = str(body.confirm_password || body.confirm || "").trim();
+    if (pw.length < 6) return json({ error: "新口令至少 6 位" }, 400);
+    if (pw !== pw2) return json({ error: "两次输入的新口令不一致" }, 400);
+    await setAdminPasswordHash(env, await sha256hex(pw));
+    return json({ ok: true, note: "口令已改好，下次登录用新口令；当前会话不受影响。" });
+  }
+
   if (path === "/api/admin/sources" && method === "GET") {
     const res = await env.DB.prepare("SELECT * FROM sources ORDER BY id").all();
     return json({ sources: res.results || [] });
@@ -878,7 +905,7 @@ label{display:block;text-align:left;font-size:13px;color:#5d6785;font-weight:600
 <button class="btn" type="submit">登录</button>
 </form>
 <div class="err" id="err"></div>
-<div class="notes"><b>登录后去哪：</b>目录海报墙和后台管理共用同一个登录会话。<br><b>会话：</b>登录成功发 HttpOnly Cookie，7 天过期；过期自动回登录页。<br><b>口令来源：</b>只存在 Cloudflare Worker 的 ADMIN_TOKEN secret 里，聊天和仓库里都没有。</div>
+<div class="notes"><b>登录后去哪：</b>目录海报墙和后台管理共用同一个登录会话。<br><b>会话：</b>登录成功发 HttpOnly Cookie，7 天过期；过期自动回登录页。<br><b>口令来源：</b>初始口令在 Worker secret 里；后台改过口令后认新口令（只存哈希），聊天和仓库里都没有明文。</div>
 </div>
 <p class="foot">本站仅保存目录元数据，不保存、不转发视频文件。<br>权利方投诉与下架联系：${complaintLine()}</p>
 </div>
@@ -1143,6 +1170,15 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 </div>
 
 <div class="card">
+<h2>修改管理口令</h2>
+<p>改成你好记的口令，下次登录（前台和后台同一个）就用新口令；改完当前会话不踢，旧口令立即失效。至少 6 位，只存哈希不存明文。</p>
+<div class="row"><input id="newPw" type="password" placeholder="新口令（至少6位）" autocomplete="new-password" style="flex:1;min-width:160px">
+<input id="confirmPw" type="password" placeholder="再输一遍新口令" autocomplete="new-password" style="flex:1;min-width:160px">
+<button class="btn pri" id="savePw" type="button">保存新口令</button></div>
+<p class="ok" id="pwMsg"></p>
+</div>
+
+<div class="card">
 <h2>新增 / 编辑来源</h2>
 <input type="hidden" id="editId">
 <div class="row"><input id="name" placeholder="来源名称" style="flex:1;min-width:150px">
@@ -1180,7 +1216,7 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <h2 style="margin-top:18px">直播订阅（预留）</h2>
 <p>V1 先留空位：等提供以前的直播订阅样例（m3u/txt），再对齐播放器壳的直播导入格式。不内置来路不明的节目流，不做代理转发。</p>
 <h2 style="margin-top:18px">设置说明</h2>
-<p>定时同步：Cron 每 30 分钟跑一轮分片（每轮 10 个源轮转，源多时约几轮覆盖完，不齐射）。口令只存于 Worker secret ADMIN_TOKEN，页面不回显明文。权利方投诉下架联系：${complaintLine()}（部署时填真实邮箱，违规源在上面停用即可下架。）</p>
+<p>定时同步：Cron 每 30 分钟跑一轮分片（每轮 10 个源轮转，源多时约几轮覆盖完，不齐射）。初始口令存于 Worker secret ADMIN_TOKEN，后台改过的口令只存哈希，页面不回显明文。权利方投诉下架联系：${complaintLine()}（部署时填真实邮箱，违规源在上面停用即可下架。）</p>
 </div>
 <p class="foot">仅个人使用 · 页面不公开收录（noindex/no-follow）<br>本站只存目录元数据，不存、不转发视频文件。</p>
 </div>
@@ -1234,6 +1270,17 @@ document.getElementById('subCopy').addEventListener('click',function(){
 });
 document.getElementById('logoutBtn').addEventListener('click',function(){
   fetch('/api/auth/logout',{method:'POST'}).then(function(){ location.href='/login'; });
+});
+document.getElementById('savePw').addEventListener('click',function(){
+  var pw=document.getElementById('newPw').value.trim();
+  var pw2=document.getElementById('confirmPw').value.trim();
+  var msg=document.getElementById('pwMsg');
+  if(pw.length<6){ msg.textContent='新口令至少 6 位'; return; }
+  if(pw!==pw2){ msg.textContent='两次输入的新口令不一致'; return; }
+  api('/api/admin/password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({new_password:pw,confirm_password:pw2})}).then(function(d){
+    document.getElementById('newPw').value=''; document.getElementById('confirmPw').value='';
+    msg.textContent=d.note||'口令已改好，下次登录用新口令。'; showErr('');
+  }).catch(function(e){ msg.textContent=e.message; });
 });
 function sourceCard(s){
   var d=document.createElement('div'); d.className='src';
@@ -1335,7 +1382,7 @@ async function handleLogin(req, env) {
   const token = str(body.token || body.password || "").trim();
   const ip = clientIp(req);
   if (await loginRateLimited(env, ip)) return json({ error: "输错太多次了，请等几分钟再试" }, 429);
-  if (!token || !timingSafeEqual(token, String(env.ADMIN_TOKEN))) {
+  if (!token || !(await verifyLoginPassword(env, token))) {
     await loginRecordFail(env, ip);
     return json({ error: "口令不对" }, 401);
   }

@@ -186,9 +186,28 @@ check("new tk ok after rotate", newCheck.status === 200 && newCheck.data.code ==
 const front = await req("GET", "/", { cookie: sessionCookie });
 check("front page markers (亮色版)", front.status === 200 && front.text.includes('id="grid"') && front.text.includes('id="kw"') && front.text.includes("noindex"), "got " + front.status);
 const adminPage = await req("GET", "/admin", { cookie: sessionCookie });
-check("admin page markers (订阅+CSV)", adminPage.status === 200 && adminPage.text.includes('id="importCsv"') && adminPage.text.includes('id="csvText"') && adminPage.text.includes('id="subRotate"') && adminPage.text.includes('id="rightsConfirm"'), "got " + adminPage.status);
+check("admin page markers (订阅+CSV+改口令)", adminPage.status === 200 && adminPage.text.includes('id="importCsv"') && adminPage.text.includes('id="csvText"') && adminPage.text.includes('id="subRotate"') && adminPage.text.includes('id="rightsConfirm"') && adminPage.text.includes('id="newPw"') && adminPage.text.includes('id="savePw"'), "got " + adminPage.status);
 const robots = await req("GET", "/robots.txt");
 check("robots disallow", robots.status === 200 && robots.text.includes("Disallow: /"), robots.text.slice(0, 60));
+
+// 改管理口令：太短/不一致被拒；改后旧口令登不了、新口令能登；Bearer 仍认 ADMIN_TOKEN；当前会话不踢
+const pwShort = await req("POST", "/api/admin/password", { cookie: sessionCookie, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ new_password: "12345", confirm_password: "12345" }) });
+check("password too short -> 400", pwShort.status === 400, "got " + pwShort.status);
+const pwMismatch = await req("POST", "/api/admin/password", { cookie: sessionCookie, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ new_password: "new-pass-123", confirm_password: "new-pass-456" }) });
+check("password mismatch -> 400", pwMismatch.status === 400, "got " + pwMismatch.status);
+const pwChange = await req("POST", "/api/admin/password", { cookie: sessionCookie, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ new_password: "new-pass-123", confirm_password: "new-pass-123" }) });
+check("password change ok", pwChange.status === 200 && pwChange.data.ok === true, JSON.stringify(pwChange.data));
+const statsAfterPw = await req("GET", "/api/admin/stats", { cookie: sessionCookie });
+check("session kept after password change", statsAfterPw.status === 200, "got " + statsAfterPw.status);
+const bearerAfterPw = await req("GET", "/api/admin/stats", { auth: "bearer" });
+check("Bearer ADMIN_TOKEN still ok after password change", bearerAfterPw.status === 200, "got " + bearerAfterPw.status);
+const oldPwLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: TOKEN }) });
+check("old password login -> 401 after change", oldPwLogin.status === 401, "got " + oldPwLogin.status);
+const newPwLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: "new-pass-123" }) });
+check("new password login ok", newPwLogin.status === 200, "got " + newPwLogin.status);
+// 恢复成初始口令，保证冒烟可重复跑
+const pwRestore = await req("POST", "/api/admin/password", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ new_password: TOKEN, confirm_password: TOKEN }) });
+check("password restore ok", pwRestore.status === 200, "got " + pwRestore.status);
 
 console.log("SMOKE_RESULT passed=" + passed + " failed=" + failed);
 process.exit(failed ? 1 : 0);
