@@ -118,6 +118,12 @@ const search = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd="
 check("search total=1", search.data.total === 1, JSON.stringify(search.data.total));
 const byType = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&t=1"));
 check("filter t=1 total=5", byType.data.total === 5, JSON.stringify(byType.data.total));
+const typeZero = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&t=0"));
+check("filter t=0 means all total=8", typeZero.data.total === 8 && typeZero.data.list.length > 0, JSON.stringify(typeZero.data.total));
+const typeAll = await req("GET", cmsPath("/api.php/provide/vod/?ac=list&t=all"));
+check("filter t=all means all total=8 with class", typeAll.data.total === 8 && Array.isArray(typeAll.data.class), JSON.stringify(typeAll.data.total));
+const typeAliasZero = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&type=0"));
+check("filter type=0 means all total=8", typeAliasZero.data.total === 8, JSON.stringify(typeAliasZero.data.total));
 const byYear = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&year=2026"));
 check("filter year=2026 total=8", byYear.data.total === 8, JSON.stringify(byYear.data.total));
 const cls = await req("GET", cmsPath("/api.php/provide/vod/?ac=list"));

@@ -199,7 +199,8 @@ function buildWhere(sp) {
     const like = "%" + wd + "%";
     binds.push(like, like, like, like);
   }
-  const t = (sp.get("t") || sp.get("type") || "").trim();
+  const tRaw = (sp.get("t") || sp.get("type") || "").trim();
+  const t = (/^0+$/.test(tRaw) || tRaw.toLowerCase() === "all") ? "" : tRaw;
   if (t) { conds.push("(type_id = ? OR type_name = ?)"); binds.push(t, t); }
   const year = (sp.get("year") || "").trim();
   if (year) { conds.push("year = ?"); binds.push(year); }
