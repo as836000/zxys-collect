@@ -208,6 +208,11 @@ function toVod(row, detail) {
   }
   return out;
 }
+// 性能：列表/合并只查窄列，绝不 SELECT * 拉 raw_json/content/play_url 大字段（2026-12-18 线上 D1 过载 500 根因）
+const CMS_MAX_LIMIT = 30;
+const ITEM_LIST_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,year,area,lang,pic,remarks,actor,director,source_time,(play_url<>'') AS has_play";
+const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time";
+const WEB_COLS = "id,source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,collected_at,updated_at,matched_source_id,matched_vod_id,matched_at";
 // ---------- 网页资料合并进 App 输出 ----------
 // 匹配：规范化片名（去空格/标点）相等 + 季数兼容（一方没写季数可配，第一季≠第二季）+ 年份兼容（都有则须相等）。
 // 匹配上：网页资料补全/升级海报、简介、演员导演、评分，不冲播放地址；未匹配：以 web:<id> 进搜索/首页，详情现搜补播放。
@@ -303,11 +308,11 @@ async function queryWebCandidates(env, wd, limit) {
       if (ADULT_BLOCK_RE.test(wd)) return [];
       const like = "%" + wd + "%";
       res = await env.DB.prepare(
-        "SELECT * FROM web_items WHERE (" + WEB_ADULT_SQL + ") AND (title LIKE ? OR description LIKE ? OR actors LIKE ? OR director LIKE ?) ORDER BY updated_at DESC, id DESC LIMIT ?"
+        "SELECT " + WEB_COLS + " FROM web_items WHERE (" + WEB_ADULT_SQL + ") AND (title LIKE ? OR description LIKE ? OR actors LIKE ? OR director LIKE ?) ORDER BY updated_at DESC, id DESC LIMIT ?"
       ).bind(like, like, like, like, limit).all();
     } else {
       res = await env.DB.prepare(
-        "SELECT * FROM web_items WHERE (" + WEB_ADULT_SQL + ") ORDER BY updated_at DESC, id DESC LIMIT ?"
+        "SELECT " + WEB_COLS + " FROM web_items WHERE (" + WEB_ADULT_SQL + ") ORDER BY updated_at DESC, id DESC LIMIT ?"
       ).bind(limit).all();
     }
     return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w));
@@ -329,7 +334,7 @@ async function findMatchedItem(env, w, cache) {
   let found = null;
   try {
     if (w.matched_source_id && w.matched_vod_id) {
-      found = await env.DB.prepare("SELECT * FROM items WHERE source_id=? AND source_vod_id=?")
+      found = await env.DB.prepare("SELECT " + ITEM_DETAIL_COLS + " FROM items WHERE source_id=? AND source_vod_id=?")
         .bind(w.matched_source_id, w.matched_vod_id).first();
       if (found && (isAdultItem(found) || !titlesMatch(found.title, w.title))) found = null;
     }
@@ -341,14 +346,10 @@ async function findMatchedItem(env, w, cache) {
         const frag = core.slice(0, len);
         if (frag.length < 2) continue;
         const res = await env.DB.prepare(
-          "SELECT * FROM items WHERE title LIKE ? ORDER BY updated_at DESC, id DESC LIMIT 50"
+          "SELECT " + ITEM_DETAIL_COLS + " FROM items WHERE title LIKE ? ORDER BY updated_at DESC, id DESC LIMIT 50"
         ).bind("%" + frag + "%").all();
         for (const r of res.results || []) if (!seen.has(r.id)) { seen.add(r.id); candidates.push(r); }
         if (candidates.some((r) => titlesMatch(r.title, w.title) && yearsCompatible(r.year, w.year))) break;
-      }
-      if (!candidates.some((r) => titlesMatch(r.title, w.title))) {
-        const res = await env.DB.prepare("SELECT * FROM items ORDER BY updated_at DESC, id DESC LIMIT 300").all();
-        for (const r of res.results || []) if (!seen.has(r.id)) { seen.add(r.id); candidates.push(r); }
       }
       const hits = candidates.filter((r) => !isAdultItem(r) && titlesMatch(r.title, w.title) && yearsCompatible(r.year, w.year));
       hits.sort((a, b) => (b.play_url ? 1 : 0) - (a.play_url ? 1 : 0));
@@ -358,6 +359,61 @@ async function findMatchedItem(env, w, cache) {
   if (found) await persistWebMatch(env, w, found);
   if (cache) cache.set(w.id, found);
   return found;
+}
+// 批量匹配：整页网页卡一次查完（已记匹配走唯一键、未记的一条 OR LIKE 窄列扫描），不再逐条全表扫
+async function batchMatchWebItems(env, cands) {
+  const out = new Map();
+  const list = (cands || []).filter((w) => w && w.title);
+  if (!list.length) return out;
+  const stored = list.filter((w) => w.matched_source_id && w.matched_vod_id);
+  if (stored.length) {
+    const cond = stored.map(() => "(source_id=? AND source_vod_id=?)").join(" OR ");
+    const binds = [];
+    for (const w of stored) binds.push(w.matched_source_id, str(w.matched_vod_id));
+    const res = await env.DB.prepare("SELECT " + ITEM_LIST_COLS + " FROM items WHERE " + cond).bind(...binds).all();
+    const byKey = new Map((res.results || []).map((r) => [r.source_id + ":" + r.source_vod_id, r]));
+    for (const w of stored) {
+      const hit = byKey.get(w.matched_source_id + ":" + str(w.matched_vod_id));
+      if (hit && !isAdultItem(hit) && titlesMatch(hit.title, w.title)) out.set(w.id, hit);
+    }
+  }
+  const rest = list.filter((w) => !out.has(w.id));
+  if (rest.length) {
+    const frags = [...new Set(rest.map((w) => coreTitle(w.title).replace(/\s+/g, "").slice(0, 8)).filter((f) => f.length >= 2))];
+    if (frags.length) {
+      const cond = frags.map(() => "title LIKE ?").join(" OR ");
+      const res = await env.DB.prepare(
+        "SELECT " + ITEM_LIST_COLS + " FROM items WHERE (" + cond + ") ORDER BY updated_at DESC, id DESC LIMIT 200"
+      ).bind(...frags.map((f) => "%" + f + "%")).all();
+      const rows = (res.results || []).filter((r) => !isAdultItem(r));
+      const toPersist = [];
+      for (const w of rest) {
+        const hits = rows.filter((r) => titlesMatch(r.title, w.title) && yearsCompatible(r.year, w.year));
+        hits.sort((a, b) => (b.has_play ? 1 : 0) - (a.has_play ? 1 : 0));
+        if (hits[0]) { out.set(w.id, hits[0]); toPersist.push([w, hits[0]]); }
+      }
+      if (toPersist.length) {
+        try {
+          await env.DB.batch(toPersist.map(([w, it]) =>
+            env.DB.prepare("UPDATE web_items SET matched_source_id=?, matched_vod_id=?, matched_at=datetime('now') WHERE id=?")
+              .bind(it.source_id, str(it.source_vod_id), w.id)));
+        } catch {}
+      }
+    }
+  }
+  return out;
+}
+// 只给本页条目找可补全的网页资料：一条 OR LIKE 窄列查询，不拉 300 条全表
+async function queryWebForRows(env, rows) {
+  const frags = [...new Set((rows || []).map((r) => coreTitle(r.title).replace(/\s+/g, "").slice(0, 8)).filter((f) => f.length >= 2))];
+  if (!frags.length) return [];
+  try {
+    const cond = frags.map(() => "title LIKE ?").join(" OR ");
+    const res = await env.DB.prepare(
+      "SELECT " + WEB_COLS + " FROM web_items WHERE (" + WEB_ADULT_SQL + ") AND (" + cond + ") ORDER BY updated_at DESC, id DESC LIMIT 100"
+    ).bind(...frags.map((f) => "%" + f + "%")).all();
+    return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w));
+  } catch { return []; }
 }
 function enrichRowWithWeb(row, webCandidates) {
   const hits = (webCandidates || []).filter((w) => titlesMatch(row.title, w.title) && yearsCompatible(row.year, w.year));
@@ -391,68 +447,85 @@ function buildWhere(sp, excludeIds) {
 }
 async function queryList(env, sp, opts = {}) {
   requireDb(env);
-  const limit = clampInt(sp.get("limit"), 20, 1, 50);
+  const limit = clampInt(sp.get("limit"), 20, 1, CMS_MAX_LIMIT);
   const page = clampInt(sp.get("pg") || sp.get("page"), 1, 1, 100000);
   const { where, binds } = buildWhere(sp, opts.excludeIds);
-  const totalRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items" + where).bind(...binds).first();
-  const total = totalRow && totalRow.c ? totalRow.c : 0;
-  const pagecount = limit ? Math.ceil(total / limit) : 0;
   const qLimit = opts.limit !== undefined ? opts.limit : limit;
   const qOffset = opts.offset !== undefined ? opts.offset : (page - 1) * limit;
   const rowsRes = await env.DB.prepare(
-    "SELECT * FROM items" + where + " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+    "SELECT " + ITEM_LIST_COLS + " FROM items" + where + " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
   ).bind(...binds, qLimit, qOffset).all();
-  return { page, pagecount, limit, total, rows: rowsRes.results || [] };
+  const rows = rowsRes.results || [];
+  let total;
+  try {
+    const totalRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items" + where).bind(...binds).first();
+    total = totalRow && totalRow.c ? totalRow.c : 0;
+  } catch {
+    // D1 过载降级：total 近似（本页之前 + 本页 + 是否可能还有下一页），列表照常返回不 500
+    total = qOffset + rows.length + (rows.length >= qLimit && qLimit > 0 ? limit : 0);
+  }
+  const pagecount = limit ? Math.ceil(total / limit) : 0;
+  return { page, pagecount, limit, total, rows };
 }
 // 合并列表：第 1 页前面带最新/命中的网页资料（匹配上的出补全后的条目卡，未匹配出 web:<id> 卡），
 // 同片去重（网页卡之间按片名去重、匹配条目从 items 列表里排除）；分页 offset 按前面占的格子顺延，不丢条目。
 // 带分类/地区/语言/源筛选时不插网页卡（网页资料没这些字段），只做海报等补全。
 async function queryMergedList(env, sp) {
-  const limit = clampInt(sp.get("limit"), 20, 1, 50);
+  const limit = clampInt(sp.get("limit"), 20, 1, CMS_MAX_LIMIT);
   const page = clampInt(sp.get("pg") || sp.get("page"), 1, 1, 100000);
   const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   const hasFilter = !!((sp.get("t") || sp.get("type") || "").trim() || (sp.get("area") || "").trim() || (sp.get("lang") || "").trim() || clampInt(sp.get("source_id") || sp.get("source"), 0, 0, 2147483647) > 0);
   const yearFilter = (sp.get("year") || "").trim();
-  if (hasFilter) {
-    const q = await queryList(env, sp);
-    const cands = await queryWebCandidates(env, wd, wd ? 50 : 300);
-    return { page, pagecount: q.pagecount, limit, total: q.total, list: q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false)) };
-  }
-  let cands = await queryWebCandidates(env, wd, wd ? 50 : 20);
-  if (yearFilter) cands = cands.filter((w) => extractYear(w.year) === yearFilter);
-  const front = [], frontItemIds = [], seenWeb = new Set(), seenItem = new Set(), cache = new Map();
-  for (const w of cands) {
-    if (front.length >= limit) break;
-    const p = titleParts(w.title);
-    const key = p.base + "|" + p.season;
-    if (!p.base || seenWeb.has(key)) continue;
-    const matched = await findMatchedItem(env, w, cache);
-    if (matched) {
-      if (seenItem.has(matched.id)) { seenWeb.add(key); continue; }
-      seenItem.add(matched.id);
-      frontItemIds.push(matched.id);
-      front.push(toVod(mergeWebIntoRow(matched, w), false));
-    } else {
-      front.push(toWebVod(w, false));
+  try {
+    if (hasFilter) {
+      const q = await queryList(env, sp);
+      const cands = await queryWebForRows(env, q.rows);
+      return { page, pagecount: q.pagecount, limit, total: q.total, list: q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false)) };
     }
-    seenWeb.add(key);
+    let cands = await queryWebCandidates(env, wd, limit + 10);
+    if (yearFilter) cands = cands.filter((w) => extractYear(w.year) === yearFilter);
+    const matchMap = await batchMatchWebItems(env, cands);
+    const front = [], frontItemIds = [], seenWeb = new Set(), seenItem = new Set();
+    for (const w of cands) {
+      if (front.length >= limit) break;
+      const p = titleParts(w.title);
+      const key = p.base + "|" + p.season;
+      if (!p.base || seenWeb.has(key)) continue;
+      const matched = matchMap.get(w.id) || null;
+      if (matched) {
+        if (seenItem.has(matched.id)) { seenWeb.add(key); continue; }
+        seenItem.add(matched.id);
+        frontItemIds.push(matched.id);
+        front.push(toVod(mergeWebIntoRow(matched, w), false));
+      } else {
+        front.push(toWebVod(w, false));
+      }
+      seenWeb.add(key);
+    }
+    const f = front.length;
+    const q = await queryList(env, sp, {
+      excludeIds: frontItemIds,
+      limit: page === 1 ? Math.max(0, limit - f) : limit,
+      offset: page === 1 ? 0 : (limit - f) + (page - 2) * limit,
+    });
+    const restCands = await queryWebForRows(env, q.rows);
+    const itemVods = q.rows.map((r) => toVod(enrichRowWithWeb(r, restCands), false));
+    const total = q.total + f;
+    return {
+      page, limit, total,
+      pagecount: limit ? Math.ceil(total / limit) : 0,
+      list: page === 1 ? [...front, ...itemVods] : itemVods,
+    };
+  } catch (e) {
+    // 合并补全失败（D1 过载等）降级为纯 items 列表，绝不整请求 500
+    const q = await queryList(env, sp);
+    return { page, pagecount: q.pagecount, limit, total: q.total, list: q.rows.map((r) => toVod(r, false)) };
   }
-  const f = front.length;
-  const q = await queryList(env, sp, {
-    excludeIds: frontItemIds,
-    limit: page === 1 ? limit - f : limit,
-    offset: page === 1 ? 0 : (limit - f) + (page - 2) * limit,
-  });
-  const itemVods = q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false));
-  const total = q.total + f;
-  return {
-    page, limit, total,
-    pagecount: limit ? Math.ceil(total / limit) : 0,
-    list: page === 1 ? [...front, ...itemVods] : itemVods,
-  };
 }
+let classesCache = { at: 0, cls: null };
 async function queryClasses(env) {
   requireDb(env);
+  if (classesCache.cls && Date.now() - classesCache.at < 60000) return classesCache.cls;
   const res = await env.DB.prepare(
     "SELECT DISTINCT type_id, type_name FROM items WHERE (type_name <> '' OR type_id <> '') AND type_name NOT LIKE '%成人%' AND type_name NOT LIKE '%伦理%' AND type_name NOT LIKE '%三级%' AND type_name NOT LIKE '%色情%' AND type_name NOT LIKE '%情色%' ORDER BY type_name, type_id"
   ).all();
@@ -465,6 +538,7 @@ async function queryClasses(env) {
     seen.add(key);
     cls.push({ type_id: id, type_name: name, type_pid: 0 });
   }
+  classesCache = { at: Date.now(), cls };
   return cls;
 }
 async function handleCms(env, url) {
@@ -483,7 +557,8 @@ async function handleCms(env, url) {
     try { await searchUpstream(env, wd); } catch {}
   }
   if (ac === "list") {
-    const cls = await queryClasses(env);
+    let cls = [];
+    try { cls = await queryClasses(env); } catch { cls = classesCache.cls || []; }
     const q = await queryMergedList(env, sp);
     return json({ code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, class: cls, list: q.list });
   }
@@ -664,7 +739,7 @@ async function upsertItemsMerged(env, sourceId, items) {
   if (!items.length) return 0;
   const ids = items.map((it) => it.source_vod_id);
   const ph = ids.map(() => "?").join(",");
-  const res = await env.DB.prepare("SELECT * FROM items WHERE source_id = ? AND source_vod_id IN (" + ph + ")").bind(sourceId, ...ids).all();
+  const res = await env.DB.prepare("SELECT " + ITEM_DETAIL_COLS + " FROM items WHERE source_id = ? AND source_vod_id IN (" + ph + ")").bind(sourceId, ...ids).all();
   const existing = new Map((res.results || []).map((r) => [String(r.source_vod_id), r]));
   const merged = items.map((it) => {
     const old = existing.get(String(it.source_vod_id));
@@ -728,13 +803,13 @@ async function fetchUpstreamDetail(env, source, sourceVodId) {
   const hit = items.find((x) => String(x.source_vod_id) === String(sourceVodId)) || items[0];
   if (!hit) return null;
   await upsertItemsMerged(env, source.id, [hit]);
-  return env.DB.prepare("SELECT * FROM items WHERE source_id = ? AND source_vod_id = ?").bind(source.id, hit.source_vod_id).first();
+  return env.DB.prepare("SELECT " + ITEM_DETAIL_COLS + " FROM items WHERE source_id = ? AND source_vod_id = ?").bind(source.id, hit.source_vod_id).first();
 }
 // 网页资料详情：先认已记下的匹配；没有就现去上游按片名搜索找可播条目，找到记下匹配下次直接出；
 // 找不到返回资料本身 + 空线路 + remarks「暂无播放源」，不报错、不让 App 崩。
 async function resolveWebDetail(env, webId) {
   let w = null;
-  try { w = await env.DB.prepare("SELECT * FROM web_items WHERE id=?").bind(webId).first(); } catch { return null; }
+  try { w = await env.DB.prepare("SELECT " + WEB_COLS + " FROM web_items WHERE id=?").bind(webId).first(); } catch { return null; }
   if (!w || !w.title || isAdultWebMeta(w)) return null;
   let matched = await findMatchedItem(env, w);
   if (!matched || !matched.play_url) {
@@ -777,10 +852,10 @@ async function resolveDetail(env, idsParam) {
     if (idx > 0 && /^\d+$/.test(head)) {
       sourceId = parseInt(head, 10);
       sourceVodId = id.slice(idx + 1);
-      row = await env.DB.prepare("SELECT * FROM items WHERE source_id = ? AND source_vod_id = ?").bind(sourceId, sourceVodId).first();
+      row = await env.DB.prepare("SELECT " + ITEM_DETAIL_COLS + " FROM items WHERE source_id = ? AND source_vod_id = ?").bind(sourceId, sourceVodId).first();
     }
     if (!row && !sourceId) {
-      row = await env.DB.prepare("SELECT * FROM items WHERE source_vod_id = ? ORDER BY updated_at DESC LIMIT 1").bind(id).first();
+      row = await env.DB.prepare("SELECT " + ITEM_DETAIL_COLS + " FROM items WHERE source_vod_id = ? ORDER BY updated_at DESC LIMIT 1").bind(id).first();
       if (row) { sourceId = row.source_id; sourceVodId = row.source_vod_id; }
     }
     if (!row || !row.play_url) {
@@ -795,7 +870,7 @@ async function resolveDetail(env, idsParam) {
       } catch {}
     }
     if (row && !isAdultItem(row)) {
-      if (!webCands) webCands = await queryWebCandidates(env, "", 300);
+      if (!webCands) webCands = await queryWebForRows(env, [row]);
       found.push(toVod(enrichRowWithWeb(row, webCands), true));
     }
   }

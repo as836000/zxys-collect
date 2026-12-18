@@ -253,6 +253,16 @@ const dn0 = (detailNoSrc.data.list || [])[0] || {};
 check("web detail no source -> 暂无播放源, no crash", detailNoSrc.data.code === 1 && dn0.vod_name === "找不到的剧XYZ" && !dn0.vod_play_url && (dn0.vod_remarks || "").includes("暂无播放源"), JSON.stringify(detailNoSrc.data).slice(0, 300));
 const searchAdultWeb = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("成人测试页")));
 check("adult web page never enters app", searchAdultWeb.data.total === 0 && (searchAdultWeb.data.list || []).length === 0, JSON.stringify(searchAdultWeb.data).slice(0, 200));
+// 性能回归（2026-12-18 线上 D1 过载 500）：limit=50 收紧不爆、连续请求全 200
+const perfLimit = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&pg=1&limit=50"));
+check("perf limit=50 capped <=30 and 200", perfLimit.status === 200 && perfLimit.data.limit <= 30 && (perfLimit.data.list || []).length <= 30, perfLimit.status + " limit=" + perfLimit.data.limit);
+let perfOk = 0;
+for (let i = 0; i < 20; i++) {
+  const paths = ["/api.php/provide/vod/?ac=list&pg=1", "/api.php/provide/vod/?ac=videolist&pg=1&limit=50", "/api.php/provide/vod/?ac=videolist&pg=2", "/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测试片目")];
+  const r = await req("GET", cmsPath(paths[i % paths.length]));
+  if (r.status === 200 && r.data.code === 1) perfOk++;
+}
+check("perf 20 consecutive cms requests all 200", perfOk === 20, "ok=" + perfOk + "/20");
 const webDel = await req("DELETE", "/api/admin/web-sources/" + webSid, { auth: "bearer" });
 const webAfterDel = await req("GET", "/api/admin/web-items", { auth: "bearer" });
 check("web delete cleans items", webDel.status === 200 && (webAfterDel.data.items || []).length === 0, JSON.stringify(webAfterDel.data).slice(0, 120));
