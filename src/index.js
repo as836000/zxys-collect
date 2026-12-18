@@ -530,7 +530,7 @@ async function queryList(env, sp, opts = {}) {
   const countKey = where + "|" + binds.join(",");
   const cachedCount = countCache.get(countKey);
   try {
-    if (cachedCount && Date.now() - cachedCount.at < 30000) {
+    if (cachedCount && Date.now() - cachedCount.at < 60000) {
       total = cachedCount.total;
     } else {
       const totalRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items" + where).bind(...binds).first();
@@ -548,7 +548,18 @@ async function queryList(env, sp, opts = {}) {
 // 合并列表：第 1 页前面带最新/命中的网页资料（匹配上的出补全后的条目卡，未匹配出 web:<id> 卡），
 // 同片去重（网页卡之间按片名去重、匹配条目从 items 列表里排除）；分页 offset 按前面占的格子顺延，不丢条目。
 // 带分类/地区/语言/源筛选时不插网页卡（网页资料没这些字段），只做海报等补全。
+const mergedListCache = new Map();
 async function queryMergedList(env, sp) {
+  // D1 省读：同一列表 45 秒内直接回 isolate 缓存（App 首页反复打开不重复扫库）
+  const cacheKey = [...sp.entries()].filter(([k]) => k !== "tk" && k !== "token").sort().map(([k, v]) => k + "=" + v).join("&");
+  const hitCache = mergedListCache.get(cacheKey);
+  if (hitCache && Date.now() - hitCache.at < 45000) return hitCache.value;
+  const value = await queryMergedListFresh(env, sp);
+  if (mergedListCache.size > 60) mergedListCache.clear();
+  mergedListCache.set(cacheKey, { at: Date.now(), value });
+  return value;
+}
+async function queryMergedListFresh(env, sp) {
   const limit = clampInt(sp.get("limit"), 20, 1, CMS_MAX_LIMIT);
   const page = clampInt(sp.get("pg") || sp.get("page"), 1, 1, 100000);
   const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
@@ -602,7 +613,7 @@ async function queryMergedList(env, sp) {
 let classesCache = { at: 0, cls: null };
 async function queryClasses(env) {
   requireDb(env);
-  if (classesCache.cls && Date.now() - classesCache.at < 60000) return classesCache.cls;
+  if (classesCache.cls && Date.now() - classesCache.at < 300000) return classesCache.cls;
   const res = await env.DB.prepare(
     "SELECT DISTINCT type_id, type_name FROM items WHERE (type_name <> '' OR type_id <> '') AND type_name NOT LIKE '%成人%' AND type_name NOT LIKE '%伦理%' AND type_name NOT LIKE '%三级%' AND type_name NOT LIKE '%色情%' AND type_name NOT LIKE '%情色%' ORDER BY type_name, type_id"
   ).all();
@@ -763,7 +774,7 @@ function normalizeItem(raw) {
     down_from: str(pick(raw, ["vod_down_from", "down_from"])),
     down_url: str(pick(raw, ["vod_down_url", "down_url"])),
     source_time: str(pick(raw, ["vod_time", "update_time", "time", "updated_at"])),
-    raw_json: JSON.stringify(raw).slice(0, 12000),
+    raw_json: JSON.stringify(raw).slice(0, 4000),
   };
 }
 function extractList(data) {
@@ -798,7 +809,9 @@ const UPSERT_SQL =
   "year=excluded.year, area=excluded.area, lang=excluded.lang, pic=excluded.pic, remarks=excluded.remarks, " +
   "content=excluded.content, actor=excluded.actor, director=excluded.director, play_from=excluded.play_from, " +
   "play_url=excluded.play_url, down_from=excluded.down_from, down_url=excluded.down_url, " +
-  "source_time=excluded.source_time, raw_json=excluded.raw_json, updated_at=datetime('now')";
+  "source_time=excluded.source_time, raw_json=excluded.raw_json, updated_at=datetime('now') " +
+  // D1 省写：字段全没变就不写（Cron/现搜重复入库不烧写额度、不 churn updated_at）
+  "WHERE items.title IS NOT excluded.title OR items.sub_title IS NOT excluded.sub_title OR items.type_id IS NOT excluded.type_id OR items.type_name IS NOT excluded.type_name OR items.year IS NOT excluded.year OR items.area IS NOT excluded.area OR items.lang IS NOT excluded.lang OR items.pic IS NOT excluded.pic OR items.remarks IS NOT excluded.remarks OR items.content IS NOT excluded.content OR items.actor IS NOT excluded.actor OR items.director IS NOT excluded.director OR items.play_from IS NOT excluded.play_from OR items.play_url IS NOT excluded.play_url OR items.down_from IS NOT excluded.down_from OR items.down_url IS NOT excluded.down_url OR items.source_time IS NOT excluded.source_time";
 async function upsertItems(env, sourceId, items) {
   let n = 0;
   for (let i = 0; i < items.length; i += 40) {
@@ -858,8 +871,14 @@ function matchesKeyword(it, wd) {
   const hay = [it.title, it.sub_title, it.actor, it.director].join(" ").toLowerCase();
   return hay.includes(wd.toLowerCase());
 }
+const upstreamSearchCache = new Map();
 async function searchUpstream(env, wd) {
   if (!wd || ADULT_BLOCK_RE.test(wd)) return;
+  // 同词 5 分钟内不重复问上游/重复入库（省 D1 写与上游请求）
+  const lastAt = upstreamSearchCache.get(wd) || 0;
+  if (Date.now() - lastAt < 300000) return;
+  upstreamSearchCache.set(wd, Date.now());
+  if (upstreamSearchCache.size > 100) upstreamSearchCache.clear();
   let sources = [];
   try { sources = await listSearchableSources(env); } catch { return; }
   for (let i = 0; i < sources.length; i += 4) {
@@ -1124,10 +1143,10 @@ async function fetchPublicHtml(url, env) {
 }
 async function saveWebItem(env, sourceId, url, meta) {
   await env.DB.prepare(`INSERT INTO web_items (source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,raw_json,collected_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now')) ON CONFLICT(source_id,canonical_url) DO UPDATE SET title=excluded.title,description=excluded.description,image_url=excluded.image_url,site_name=excluded.site_name,media_type=excluded.media_type,year=excluded.year,director=excluded.director,actors=excluded.actors,duration=excluded.duration,rating=excluded.rating,raw_json=excluded.raw_json,matched_source_id=NULL,matched_vod_id='',matched_at=NULL,collected_at=datetime('now'),updated_at=datetime('now')`)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now')) ON CONFLICT(source_id,canonical_url) DO UPDATE SET title=excluded.title,description=excluded.description,image_url=excluded.image_url,site_name=excluded.site_name,media_type=excluded.media_type,year=excluded.year,director=excluded.director,actors=excluded.actors,duration=excluded.duration,rating=excluded.rating,raw_json=excluded.raw_json,matched_source_id=NULL,matched_vod_id='',matched_at=NULL,collected_at=datetime('now'),updated_at=datetime('now') WHERE web_items.title IS NOT excluded.title OR web_items.description IS NOT excluded.description OR web_items.image_url IS NOT excluded.image_url OR web_items.year IS NOT excluded.year OR web_items.director IS NOT excluded.director OR web_items.actors IS NOT excluded.actors OR web_items.rating IS NOT excluded.rating`)
     .bind(sourceId, url, meta.title, meta.description, meta.image_url, meta.site_name, meta.media_type, String(meta.year || '').slice(0, 30), meta.director, meta.actors, String(meta.duration || '').slice(0, 80), String(meta.rating || '').slice(0, 40), JSON.stringify(meta.raw || {}).slice(0, 12000)).run();
 }
-async function collectOneWebUrl(env, source, url, taskId) {
+async function collectOneWebUrl(env, source, url, taskId, keyword) {
   const u = new URL(url); const base = new URL(source.base_url);
   if (u.hostname !== base.hostname && !u.hostname.endsWith('.' + base.hostname)) throw new Error('导入网址必须属于该采集源域名');
   const page = await fetchPublicHtml(url, env); const finalHost = new URL(page.finalUrl).hostname;
@@ -1135,6 +1154,8 @@ async function collectOneWebUrl(env, source, url, taskId) {
   const meta = parseWebMetadata(page.html, page.finalUrl);
   if (!meta.title) throw new Error('页面未发现可识别的标题元数据');
   if (isAdultWebMeta(meta)) throw new Error('命中成人/伦理/三级/色情/情色硬排除，未入库');
+  // 关键词搜索相关性：标题不含关键词的（搜索页侧栏推荐等）不入库
+  if (keyword) { const norm = (t) => String(t || '').replace(/[\s\-—_·:：,，.。!！?？《》「」『』()（）\[\]]/g, ''); if (!norm(meta.title).includes(norm(keyword))) throw new Error('与关键词不相关，未入库：' + meta.title); }
   await saveWebItem(env, source.id, page.finalUrl, meta);
   // 采完顺手匹配一次可播条目并记下，App 首页/详情直接出合并卡
   try {
@@ -1160,14 +1181,15 @@ async function runWebTask(env, taskId) {
       if (finalSearchHost !== sourceHost && !finalSearchHost.endsWith('.' + sourceHost)) throw new Error('搜索页重定向到了采集源域名之外');
       const links = [...page.html.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
       // 详情链接识别：原有 .html/.shtml、/v_、/x/cover/、/v/，另认 TMDB 式 /(tv|movie)/<纯数字>(-slug)?(?query|#hash|结尾)（/person/<数字>、/tv/<数字>/season/1 子页不认）；同域名限制保留。先保序去重再截 30，避免海报+标题重复链接占名额。
-      urls = [...new Set(links.map(m => { try { return new URL(decodeHtml(m[1]), page.finalUrl).toString(); } catch { return ''; } }).filter(x => x && new URL(x).hostname === new URL(source.base_url).hostname && /(?:\.(?:html?|shtml)(?:[?#]|$)|\/v_|\/x\/cover\/|\/v\/|\/(?:tv|movie)\/\d+(?:-[^/?#]+)?(?:[?#]|$))/i.test(x)))].slice(0, 30);
+      // 排除导航/分类/留言/播放页（MacCMS 站搜索页满是这类 .html 链接，采进来全是垃圾卡）
+      urls = [...new Set(links.map(m => { try { return new URL(decodeHtml(m[1]), page.finalUrl).toString(); } catch { return ''; } }).filter(x => x && new URL(x).hostname === new URL(source.base_url).hostname && !/(?:\/gbook\/|\/label\/|\/map\/|\/vod\/type\/|\/vod\/search|\/vod\/play\/|\/search(?:[/?#]|$))/i.test(x) && /(?:\.(?:html?|shtml)(?:[?#]|$)|\/v_|\/x\/cover\/|\/v\/|\/(?:tv|movie)\/\d+(?:-[^/?#]+)?(?:[?#]|$))/i.test(x)))].slice(0, 30);
       if (!urls.length) throw new Error('搜索页没有识别到详情页链接；可改用批量网址导入');
     }
     // 单次执行最多采 20 个网址（Worker 子请求预算），剩余自动排成新任务由 Cron 继续，避免 100 条一口气打爆。
     const allUrls = [...new Set(urls.map((x) => str(x).trim()).filter(Boolean))].slice(0, 100);
     const batch = allUrls.slice(0, 20); const rest = allUrls.slice(20);
-    if (rest.length) await env.DB.prepare("INSERT INTO collection_tasks (source_id,task_type,payload) VALUES (?,'import',?)").bind(source.id, JSON.stringify({ urls: rest })).run();
-    const results = []; for (const u of batch) { try { results.push(await collectOneWebUrl(env, source, u, taskId)); } catch (e) { await env.DB.prepare("INSERT INTO collection_logs (task_id,source_id,url,status,message) VALUES (?,?,?,'failed',?)").bind(taskId, source.id, String(u).slice(0, 2000), String(e.message || e).slice(0, 1000)).run(); } await sleep(250); }
+    if (rest.length) await env.DB.prepare("INSERT INTO collection_tasks (source_id,task_type,payload) VALUES (?,'import',?)").bind(source.id, JSON.stringify({ urls: rest, keyword: payload.keyword || '' })).run();
+    const results = []; for (const u of batch) { try { results.push(await collectOneWebUrl(env, source, u, taskId, payload.keyword || '')); } catch (e) { await env.DB.prepare("INSERT INTO collection_logs (task_id,source_id,url,status,message) VALUES (?,?,?,'failed',?)").bind(taskId, source.id, String(u).slice(0, 2000), String(e.message || e).slice(0, 1000)).run(); } await sleep(250); }
     if (!results.length && !rest.length) throw new Error('本任务没有成功采集到影视资料');
     await env.DB.prepare("UPDATE web_sources SET last_collect_at=datetime('now'),last_error='',updated_at=datetime('now') WHERE id=?").bind(source.id).run();
     await env.DB.prepare("UPDATE collection_tasks SET status='success',finished_at=datetime('now'),error='' WHERE id=?").bind(taskId).run();
@@ -1183,6 +1205,12 @@ async function queueWebTask(env, ctx, sourceId, type, payload) {
 }
 
 async function runWebMaintenance(env) {
+  // 日志清理：30 天前的同步/采集日志与已完成任务删掉，防 D1 存储慢慢涨
+  try { await env.DB.batch([
+    env.DB.prepare("DELETE FROM sync_logs WHERE started_at < datetime('now','-30 days')"),
+    env.DB.prepare("DELETE FROM collection_logs WHERE created_at < datetime('now','-30 days')"),
+    env.DB.prepare("DELETE FROM collection_tasks WHERE status IN ('success','failed') AND created_at < datetime('now','-30 days')"),
+  ]); } catch {}
   // 卡死的 running 任务（Worker 中途被杀）超过 30 分钟放回队列，避免永远堵住。
   try { await env.DB.prepare("UPDATE collection_tasks SET status='queued' WHERE status='running' AND started_at IS NOT NULL AND datetime(started_at, '+30 minutes') <= datetime('now')").run(); } catch {}
   // 每轮最多处理 2 个待办任务（每任务最多 20 网址），避免单次 Cron 占满 Worker 子请求预算。
