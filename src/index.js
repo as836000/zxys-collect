@@ -17,6 +17,75 @@
 
 // ---- 站点常量（交付默认项，改名只改这里）----
 const SITE_NAME = "个人影视目录";
+// 主题：默认灰暗，自动/浅色/灰暗三档，localStorage 记住（登录/前台/后台共用）
+const THEME_SNIPPET = `<script>
+(function(){
+  var mode='dark';
+  try{ mode=localStorage.getItem('zxys-theme')||'dark'; }catch(e){}
+  if(['auto','light','dark'].indexOf(mode)<0) mode='dark';
+  function resolved(m){ return m==='auto' ? (window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light') : m; }
+  window.__zxysThemeMode=mode;
+  document.documentElement.dataset.theme=resolved(mode);
+  document.addEventListener('DOMContentLoaded',function(){
+    var bar=document.createElement('div'); bar.className='themebar'; bar.setAttribute('role','group'); bar.setAttribute('aria-label','主题');
+    [['auto','自动'],['light','浅色'],['dark','灰暗']].forEach(function(pair){
+      var b=document.createElement('button'); b.type='button'; b.textContent=pair[1]; b.dataset.mode=pair[0];
+      if(pair[0]===mode) b.className='on';
+      b.onclick=function(){
+        mode=pair[0]; window.__zxysThemeMode=mode;
+        try{ localStorage.setItem('zxys-theme',mode); }catch(e){}
+        document.documentElement.dataset.theme=resolved(mode);
+        var bs=bar.querySelectorAll('button'); for(var i=0;i<bs.length;i++) bs[i].className=(bs[i].dataset.mode===mode?'on':'');
+      };
+      bar.appendChild(b);
+    });
+    document.body.appendChild(bar);
+    if(window.matchMedia){ var mq=matchMedia('(prefers-color-scheme: dark)');
+      var onCh=function(){ if(window.__zxysThemeMode==='auto') document.documentElement.dataset.theme=resolved('auto'); };
+      if(mq.addEventListener) mq.addEventListener('change',onCh); }
+  });
+})();
+</script><style>
+.themebar{position:fixed;right:12px;bottom:12px;z-index:998;display:flex;gap:2px;padding:3px;border-radius:999px;background:rgba(255,255,255,.85);border:1px solid rgba(0,0,0,.08);box-shadow:0 6px 20px rgba(0,0,0,.18)}
+.themebar button{border:0;background:transparent;color:#5d6785;font-size:13px;padding:7px 12px;border-radius:999px;cursor:pointer}
+.themebar button.on{background:linear-gradient(90deg,#5f7cff,#a65cff);color:#fff;font-weight:700}
+html[data-theme="dark"] body{background:linear-gradient(160deg,#22252c,#2a2d35 48%,#242833);color:#e8eaf0}
+html[data-theme="dark"] .blob{opacity:.22}
+html[data-theme="dark"] .themebar{background:rgba(44,48,58,.92);border-color:rgba(255,255,255,.12)}
+html[data-theme="dark"] .themebar button{color:#a7adbb}
+html[data-theme="dark"] .themebar button.on{color:#fff}
+html[data-theme="dark"] .card,html[data-theme="dark"] .glass,html[data-theme="dark"] .stat,html[data-theme="dark"] .src,html[data-theme="dark"] details.adv>summary{background:rgba(52,56,66,.88);border-color:rgba(255,255,255,.09);box-shadow:0 10px 26px rgba(0,0,0,.35);color:#e8eaf0}
+html[data-theme="dark"] .card.grad{background:linear-gradient(140deg,rgba(95,124,255,.22),rgba(166,92,255,.18)),rgba(52,56,66,.9)}
+html[data-theme="dark"] input,html[data-theme="dark"] select,html[data-theme="dark"] textarea,html[data-theme="dark"] .inp{background:#333743;color:#e8eaf0;border-color:#454b5a}
+html[data-theme="dark"] input::placeholder,html[data-theme="dark"] textarea::placeholder{color:#8b93a5}
+html[data-theme="dark"] .btn{background:#3a3f4c;color:#dbe0ec;border-color:#4a5062}
+html[data-theme="dark"] .btn.pri{background:linear-gradient(90deg,#5f7cff,#a65cff);color:#fff;border-color:transparent}
+html[data-theme="dark"] .btn.del{background:#4a2b33;color:#ff9db0;border-color:#6b3a45}
+html[data-theme="dark"] .linkbtn{color:#a7adbb}
+html[data-theme="dark"] .sub,html[data-theme="dark"] .notes,html[data-theme="dark"] label,html[data-theme="dark"] .card p,html[data-theme="dark"] .stat .k,html[data-theme="dark"] .stat .s,html[data-theme="dark"] .src .url,html[data-theme="dark"] .src .meta,html[data-theme="dark"] .note,html[data-theme="dark"] .foot,html[data-theme="dark"] .meta .s,html[data-theme="dark"] .info .k,html[data-theme="dark"] .sheet .sub2{color:#a7adbb}
+html[data-theme="dark"] .notes b,html[data-theme="dark"] .statebox b{color:#e8eaf0}
+html[data-theme="dark"] .lock,html[data-theme="dark"] .lockpill,html[data-theme="dark"] .kind,html[data-theme="dark"] .mchip{background:#39415c;color:#b9c6ff}
+html[data-theme="dark"] .kind.var{background:#453a63;color:#cdbcf5}
+html[data-theme="dark"] .kind.uns{background:#57471f;color:#f2d492}
+html[data-theme="dark"] .kind.live{background:#3a3f4c;color:#a7adbb}
+html[data-theme="dark"] .chip,html[data-theme="dark"] .filters .sel,html[data-theme="dark"] .headbtn,html[data-theme="dark"] #more,html[data-theme="dark"] .line,html[data-theme="dark"] .ep,html[data-theme="dark"] .closebtn{background:rgba(58,63,76,.9);color:#dbe0ec;border-color:#4a5062}
+html[data-theme="dark"] .chip.on,html[data-theme="dark"] .line.on{background:linear-gradient(90deg,#5f7cff,#a65cff);color:#fff;border-color:transparent}
+html[data-theme="dark"] .search input{background:transparent;color:#e8eaf0}
+html[data-theme="dark"] pre{background:#2c303a;border-color:#454b5a;color:#c9cfdd}
+html[data-theme="dark"] label.chk,html[data-theme="dark"] .warn{background:#4a4028;border-color:#6b5c33;color:#ecd9a8}
+html[data-theme="dark"] .addr,html[data-theme="dark"] .policy{background:#2e3852;border-color:#42507a;color:#c3cffb}
+html[data-theme="dark"] .pill{background:#1f4634;color:#7fe0ae}
+html[data-theme="dark"] .pill.off{background:#4a2b33;color:#ff9db0}
+html[data-theme="dark"] .err{color:#ff9db0}
+html[data-theme="dark"] .srcerr{background:#4a2b33;color:#ff9db0}
+html[data-theme="dark"] .sheet{background:rgba(44,48,58,.97);border-top-color:#454b5a;color:#e8eaf0}
+html[data-theme="dark"] .sheet p.desc{color:#c9cfdd}
+html[data-theme="dark"] .nopic{background:linear-gradient(160deg,#3a3f4c,#2c303a);color:#a7adbb}
+html[data-theme="dark"] .card img{background:#3a3f4c}
+html[data-theme="dark"] .skel{background:linear-gradient(100deg,#343945 40%,#3f4554 50%,#343945 60%);background-size:200% 100%}
+html[data-theme="dark"] .statebox{color:#a7adbb}
+</style>`;
+
 // 权利方投诉/下架联系邮箱：部署前填真实邮箱（留空时页面显示占位提示，不编造地址）
 const COMPLAINT_EMAIL = "";
 const SESSION_TTL_SECONDS = 7 * 24 * 3600;
@@ -1399,6 +1468,7 @@ function loginPage() {
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
+${THEME_SNIPPET}
 <title>登录 · ${SITE_NAME}</title><style>
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1d2440;background:linear-gradient(160deg,#e7efff,#f2edff 48%,#e3f6ff);min-height:100vh}
 .blob{position:fixed;border-radius:50%;filter:blur(50px);opacity:.55}.b1{width:260px;height:260px;background:#9db4ff;top:-80px;right:-60px}.b2{width:220px;height:220px;background:#d3a6ff;bottom:60px;left:-90px}
@@ -1447,6 +1517,7 @@ function frontPage() {
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
+${THEME_SNIPPET}
 <title>${SITE_NAME}</title><style>
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1d2440;background:linear-gradient(160deg,#e7efff,#f2edff 48%,#e3f6ff);min-height:100vh}
 .blob{position:fixed;border-radius:50%;filter:blur(50px);opacity:.55;z-index:0}.b1{width:260px;height:260px;background:#9db4ff;top:-80px;right:-60px}.b2{width:220px;height:220px;background:#d3a6ff;bottom:60px;left:-90px}
@@ -1632,6 +1703,7 @@ function adminPage() {
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
+${THEME_SNIPPET}
 <title>管理 · ${SITE_NAME}</title><style>
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1d2440;background:linear-gradient(165deg,#e7efff,#f2edff 55%,#e3f6ff);min-height:100vh}
 .blob{position:fixed;border-radius:50%;filter:blur(48px);opacity:.5}.b1{width:220px;height:220px;background:#9db4ff;top:-70px;right:-50px}.b2{width:190px;height:190px;background:#d3a6ff;bottom:30px;left:-70px}
@@ -1654,6 +1726,11 @@ textarea{width:100%}
 .err{color:#b02a3f;font-size:13px;min-height:18px}.ok{color:#137a4a;font-size:13px}
 #toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:999;max-width:min(92vw,560px);padding:12px 18px;border-radius:14px;background:#b02a3f;color:#fff;font-size:14px;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.28);display:none;text-align:center}
 #toast.ok{background:#137a4a}
+.card.big h2{font-size:20px}.card.big input,.card.big select{font-size:17px;min-height:56px;border-radius:14px}
+.btn.big{width:100%;min-height:56px;font-size:17px;border-radius:14px}
+.linkbtn{background:none;border:0;color:#5d6785;font-size:13px;text-decoration:underline;cursor:pointer;padding:8px 4px}
+details.adv{margin-top:14px}details.adv>summary{cursor:pointer;font-size:16px;font-weight:700;color:#33407c;padding:16px;border-radius:20px;background:rgba(255,255,255,.72);border:1px solid rgba(255,255,255,.95);list-style:none}
+details.adv>summary::-webkit-details-marker{display:none}
 .src{margin-top:10px;border-radius:18px;padding:14px 16px;background:rgba(255,255,255,.78);border:1px solid rgba(255,255,255,.95);box-shadow:0 8px 22px rgba(84,102,190,.11)}
 .src .nm{font-size:16px;font-weight:700}
 .kind{padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#e6ecff;color:#3d4b8f;margin-left:8px}
@@ -1683,13 +1760,52 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <div class="stat"><div class="k">登录会话</div><div class="v" style="font-size:16px;padding-top:6px">已登录</div><div class="s">HttpOnly Cookie · 7 天过期</div></div>
 </div>
 
-<div class="card grad">
-<h2>我的订阅（给播放器壳用）</h2>
-<p>壳里添加本站为源时填带令牌的地址。网页登录和壳令牌是两套校验，互不通用。</p>
+<div class="card grad big">
+<h2>输剧名采集</h2>
+<p>选个网站，输剧名，点采集。采好的资料自动进播放器，能搜能播。</p>
+<div class="row"><select id="webSourceSelect" style="flex:1;min-width:160px"><option value="">先添加网站</option></select></div>
+<div class="row"><input id="webKeyword" placeholder="输剧名，如：藏海传" style="flex:1;min-width:160px"></div>
+<button class="btn pri big" id="startWebSearch" type="button">开始采集</button>
+<p class="ok" id="webResult" style="font-size:15px;margin-top:10px"></p>
+</div>
+
+<div class="card big">
+<h2>加网站</h2>
+<p>填网站名和网址就行，类型和搜索方式自动认。</p>
+<div class="row"><input id="webName" placeholder="网站名称，如：小宝" style="flex:1;min-width:140px"></div>
+<div class="row"><input id="webBase" placeholder="网站网址，如 https://ibaotv.com" style="flex:1;min-width:200px"></div>
+<label class="chk"><input id="webRights" type="checkbox"><span>我确认只采公开资料，不绕登录/付费。</span></label>
+<div style="height:8px"></div>
+<button class="btn pri big" id="addWebSource" type="button">添加网站</button>
+<p class="ok" id="addWebMsg" style="font-size:15px;margin-top:10px"></p>
+</div>
+
+<div class="card big">
+<h2>订阅链接</h2>
+<p>播放器里添加本站为源时，填带令牌的订阅地址。</p>
 <div id="subState">读取中…</div>
 <div class="addr" id="subOnce" style="display:none"></div>
-<div class="row"><button class="btn pri" id="subRotate" type="button">重新生成令牌</button><button class="btn" id="subCopy" type="button" disabled>复制导入地址</button></div>
-<div class="warn">重新生成后旧令牌立即失效，壳要改填新地址；重置前会二次确认。明文只在生成那一刻显示一次，库里只存哈希，刷新后不再显示。</div>
+<div style="height:8px"></div>
+<button class="btn pri big" id="subCopy" type="button" disabled>复制导入地址</button>
+<div class="row"><button class="linkbtn" id="subRotate" type="button">重新生成链接（旧链接会失效）</button></div>
+</div>
+
+<details class="adv" id="advancedBox">
+<summary>高级设置（源管理 / 批量导入 / 日志 / 改口令）</summary>
+
+<div class="card">
+<h2>网页采集源管理</h2>
+<p>搜索模板用 <b>{keyword}</b> 代表关键词。加网站时没认出的，在这里补填。</p>
+<div class="row"><select id="webKey"><option value="generic">通用网页</option><option value="iqiyi">爱奇艺页面</option><option value="tencent">腾讯视频页面</option><option value="youku">优酷页面</option></select><input id="webSearchTemplate" placeholder="搜索 URL 模板（可留空）如 https://example.com/search?key={keyword}" style="flex:1;min-width:260px"></div>
+<div class="row"><button class="btn" id="reloadWeb" type="button">刷新网页库</button></div>
+<div id="webSources"></div>
+<h2 style="margin-top:18px">批量导入影视详情页网址</h2>
+<p>每行一个详情页 URL，最多 100 条；网址需属于上面「输剧名采集」里选定的网站。</p>
+<textarea id="webUrls" rows="5" placeholder="https://www.example.com/movie/123.html
+https://www.example.com/movie/456.html"></textarea>
+<div class="row"><button class="btn pri" id="startWebImport" type="button">开始批量采集</button></div>
+<h2 style="margin-top:18px">最近网页采集任务 / 日志</h2><pre id="webTasks">—</pre>
+<h2 style="margin-top:18px">已采集网页资料</h2><div id="webItems"></div>
 </div>
 
 <div class="card">
@@ -1733,25 +1849,6 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <p class="ok" id="syncMsg"></p>
 </div>
 
-<div class="card grad">
-<h2>2.0 网页影视资料采集</h2>
-<p>添加网站主页和可公开访问的搜索 URL 模板。模板里用 <b>{keyword}</b> 代表关键词、<b>{page}</b> 代表页码。示例仅是格式示意，需按网站实际公开搜索地址填写。采集器只读取页面标题、简介、海报及公开结构化资料，不提取视频播放流。</p>
-<div class="row"><input id="webName" placeholder="网站名称，如爱奇艺" style="flex:1;min-width:140px"><input id="webBase" placeholder="网站主页 https://www.example.com" style="flex:2;min-width:220px"></div>
-<div class="row"><select id="webKey"><option value="generic">通用网页</option><option value="iqiyi">爱奇艺页面</option><option value="tencent">腾讯视频页面</option><option value="youku">优酷页面</option></select><input id="webSearchTemplate" placeholder="搜索 URL 模板（可留空）如 https://example.com/search?key={keyword}" style="flex:1;min-width:260px"></div>
-<label class="chk"><input id="webRights" type="checkbox"><span>我确认只采集我有权访问和使用的公开网页资料，并遵守网站条款；不绕过登录、付费、验证码或 DRM。</span></label>
-<div class="row"><button class="btn pri" id="addWebSource" type="button">添加网页采集源</button><button class="btn" id="reloadWeb" type="button">刷新网页库</button></div>
-<div id="webSources"></div>
-<h2 style="margin-top:18px">批量导入影视详情页网址</h2>
-<p>每行一个详情页 URL，最多 100 条；网址需属于上面选定的采集源域名。</p>
-<div class="row"><select id="webSourceSelect" style="flex:1;min-width:160px"><option value="">先添加网页采集源</option></select></div>
-<textarea id="webUrls" rows="5" placeholder="https://www.example.com/movie/123.html
-https://www.example.com/movie/456.html"></textarea>
-<div class="row"><button class="btn pri" id="startWebImport" type="button">开始批量采集</button><input id="webKeyword" placeholder="关键词搜索" style="flex:1;min-width:130px"><button class="btn" id="startWebSearch" type="button">搜索并采集</button></div>
-<pre id="webResult">网页采集结果、任务状态和影视资料会显示在这里</pre>
-<h2 style="margin-top:18px">最近网页采集任务 / 日志</h2><pre id="webTasks">—</pre>
-<h2 style="margin-top:18px">已采集网页资料</h2><div id="webItems"></div>
-</div>
-
 <div class="card">
 <h2>最近同步日志</h2>
 <pre id="logs">—</pre>
@@ -1760,6 +1857,7 @@ https://www.example.com/movie/456.html"></textarea>
 <h2 style="margin-top:18px">设置说明</h2>
 <p>定时同步：Cron 每 30 分钟跑一轮分片（每轮 10 个源轮转，源多时约几轮覆盖完，不齐射）。初始口令存于 Worker secret ADMIN_TOKEN，后台改过的口令只存哈希，页面不回显明文。权利方投诉下架联系：${complaintLine()}（部署时填真实邮箱，违规源在上面停用即可下架。）</p>
 </div>
+</details>
 <p class="foot">仅个人使用 · 页面不公开收录（noindex/no-follow）<br>本站只存目录元数据，不存、不转发视频文件。</p>
 </div>
 <script>
@@ -1811,12 +1909,12 @@ document.getElementById('subRotate').addEventListener('click',function(){
     lastImportUrl=d.import_url;
     var once=document.getElementById('subOnce'); once.style.display='block'; once.textContent=d.import_url;
     document.getElementById('subCopy').disabled=false;
-    showErr(''); loadSub();
+    showOk('新订阅链接已生成，记得复制到播放器。'); loadSub();
   }).catch(function(e){ showErr(e.message); });
 });
 document.getElementById('subCopy').addEventListener('click',function(){
   if(!lastImportUrl) return;
-  if(navigator.clipboard&&navigator.clipboard.writeText){ navigator.clipboard.writeText(lastImportUrl).then(function(){ showErr('已复制导入地址，去壳里粘贴。'); }); }
+  if(navigator.clipboard&&navigator.clipboard.writeText){ navigator.clipboard.writeText(lastImportUrl).then(function(){ showOk('已复制导入地址，去播放器里粘贴。'); }); }
   else { showErr('请手动复制上面这条地址：'+lastImportUrl); }
 });
 document.getElementById('logoutBtn').addEventListener('click',function(){
@@ -1919,22 +2017,34 @@ document.getElementById('importCsv').addEventListener('click',function(){
 function webApi(path, opts){ return api(path,opts); }
 function loadWebSources(){
   webApi('/api/admin/web-sources').then(function(d){
-    var box=document.getElementById('webSources'), sel=document.getElementById('webSourceSelect'); box.textContent=''; sel.textContent='';
+    var box=document.getElementById('webSources'), sel=document.getElementById('webSourceSelect'); var prevSel=sel.value; box.textContent=''; sel.textContent='';
     (d.sources||[]).forEach(function(src){ var o=document.createElement('option'); o.value=src.id; o.textContent='#'+src.id+' '+src.name; sel.appendChild(o);
       var row=document.createElement('div'); row.className='src'; var h=document.createElement('div'); h.className='nm'; h.textContent=src.name+' · '+(src.enabled?'启用':'停用'); row.appendChild(h);
       var u=document.createElement('div'); u.className='url'; u.textContent=src.base_url; row.appendChild(u);
       var m=document.createElement('div'); m.className='meta'; m.textContent='上次采集：'+(src.last_collect_at||'尚未采集')+' · 更新周期 '+src.interval_minutes+' 分钟'+(src.last_error?' · '+src.last_error:''); row.appendChild(m);
       var b=document.createElement('button'); b.className='btn'; b.type='button'; b.textContent=src.enabled?'停用':'启用'; b.onclick=function(){ webApi('/api/admin/web-sources/'+src.id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!src.enabled})}).then(loadWebSources).catch(function(e){showErr(e.message);}); }; row.appendChild(b);
       var del=document.createElement('button'); del.className='btn del'; del.type='button'; del.textContent='删除'; del.onclick=function(){ if(confirm('删除这个网页源及其采集资料？')) webApi('/api/admin/web-sources/'+src.id,{method:'DELETE'}).then(loadWebSources).then(loadWebItems).catch(function(e){showErr(e.message);}); }; row.appendChild(del); box.appendChild(row);
-    }); if(!(d.sources||[]).length){ box.textContent='还没有网页采集源'; sel.innerHTML='<option value="">先添加网页采集源</option>'; }
+    }); if(!(d.sources||[]).length){ box.textContent='还没有网页采集源'; sel.innerHTML='<option value="">先添加网站</option>'; } else { var pick=null; for(var i=0;i<sel.options.length;i++){ if(sel.options[i].value===prevSel) pick=prevSel; } if(!pick){ for(var j=0;j<sel.options.length;j++){ if(/TMDB/i.test(sel.options[j].textContent)) { pick=sel.options[j].value; break; } } } if(pick) sel.value=pick; }
   }).catch(function(e){showErr(e.message);});
 }
 function loadWebItems(){
   webApi('/api/admin/web-items?limit=30').then(function(d){ var box=document.getElementById('webItems'); box.textContent=''; (d.items||[]).forEach(function(it){ var row=document.createElement('div'); row.className='src'; var t=document.createElement('div'); t.className='nm'; t.textContent=it.title||'未命名页面'; row.appendChild(t); var p=document.createElement('div'); p.className='url'; p.textContent=(it.year||'')+' · '+(it.source_name||'')+' · '+it.canonical_url; row.appendChild(p); if(it.description){var desc=document.createElement('div');desc.className='meta';desc.textContent=it.description.slice(0,220);row.appendChild(desc);} box.appendChild(row); }); if(!(d.items||[]).length) box.textContent='暂无采集资料'; }).catch(function(e){showErr(e.message);});
 }
 document.getElementById('addWebSource').addEventListener('click',function(){
-  var body={name:document.getElementById('webName').value.trim(),base_url:document.getElementById('webBase').value.trim(),site_key:document.getElementById('webKey').value,search_url_template:document.getElementById('webSearchTemplate').value.trim(),rights_confirmed:document.getElementById('webRights').checked};
-  webApi('/api/admin/web-sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(d){showOk('网页采集源已添加：'+((d.source&&d.source.name)||body.name));document.getElementById('webName').value='';document.getElementById('webBase').value='';document.getElementById('webSearchTemplate').value='';document.getElementById('webRights').checked=false;loadWebSources();}).catch(function(e){showErr(e.message);});
+  var baseRaw=document.getElementById('webBase').value.trim();
+  if(baseRaw && !/^https?:\/\//i.test(baseRaw)) baseRaw='https://'+baseRaw;
+  var host=''; try{ host=new URL(baseRaw).hostname.toLowerCase(); }catch(e){}
+  var nameVal=document.getElementById('webName').value.trim()||host;
+  var keyVal=document.getElementById('webKey').value, tplVal=document.getElementById('webSearchTemplate').value.trim(), inferred=true;
+  if(!tplVal){
+    if(/(^|\.)themoviedb\.org$/.test(host)){ keyVal='generic'; tplVal='https://www.themoviedb.org/search?query={keyword}&language=zh-CN'; }
+    else if(/(^|\.)iqiyi\.com$/.test(host)){ keyVal='iqiyi'; tplVal='https://so.iqiyi.com/so/q_{keyword}'; }
+    else if(/(^|\.)v\.qq\.com$/.test(host)){ keyVal='tencent'; tplVal='https://v.qq.com/x/search/?q={keyword}'; }
+    else if(/(^|\.)youku\.com$/.test(host)){ keyVal='youku'; tplVal='https://so.youku.com/search_video/q_{keyword}'; }
+    else { keyVal='generic'; inferred=false; }
+  }
+  var body={name:nameVal,base_url:baseRaw,site_key:keyVal,search_url_template:tplVal,rights_confirmed:document.getElementById('webRights').checked};
+  webApi('/api/admin/web-sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(d){var nm=(d.source&&d.source.name)||body.name;var msg='网站已添加：'+nm+(inferred?'，可以直接输剧名采集。':'。没认出它的搜索方式，可在高级设置里补搜索模板，或批量导入详情网址。');document.getElementById('addWebMsg').textContent=msg;showOk(msg);document.getElementById('webName').value='';document.getElementById('webBase').value='';document.getElementById('webSearchTemplate').value='';document.getElementById('webRights').checked=false;loadWebSources();}).catch(function(e){document.getElementById('addWebMsg').textContent='添加失败：'+e.message;showErr(e.message);});
 });
 document.getElementById('startWebImport').addEventListener('click',function(){ var urls=document.getElementById('webUrls').value.split(/\\r?\\n/).map(function(x){return x.trim();}).filter(Boolean); var sid=Number(document.getElementById('webSourceSelect').value); if(!sid||!urls.length){showErr('先选择网页采集源，并粘贴详情页网址');return;} webApi('/api/admin/web-import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,urls:urls})}).then(function(d){document.getElementById('webResult').textContent='任务已创建：#'+d.task_id+'。采集完成后点击刷新网页库。';showOk('批量采集任务已创建：#'+d.task_id);}).catch(function(e){showErr(e.message);}); });
 document.getElementById('startWebSearch').addEventListener('click',function(){ var sid=Number(document.getElementById('webSourceSelect').value), keyword=document.getElementById('webKeyword').value.trim(); if(!sid||!keyword){showErr('先选择来源并输入关键词');return;} webApi('/api/admin/web-search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,keyword:keyword})}).then(function(d){document.getElementById('webResult').textContent='搜索采集任务已创建：#'+d.task_id+'。完成后刷新网页库。';showOk('搜索采集任务已创建：#'+d.task_id);}).catch(function(e){showErr(e.message);}); });
