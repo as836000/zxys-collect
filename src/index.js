@@ -244,7 +244,7 @@ async function queryList(env, sp) {
 async function queryClasses(env) {
   requireDb(env);
   const res = await env.DB.prepare(
-    "SELECT DISTINCT type_id, type_name FROM items WHERE type_name <> '' OR type_id <> '' ORDER BY type_name, type_id"
+    "SELECT DISTINCT type_id, type_name FROM items WHERE (type_name <> '' OR type_id <> '') AND type_name NOT LIKE '%成人%' AND type_name NOT LIKE '%伦理%' AND type_name NOT LIKE '%三级%' AND type_name NOT LIKE '%色情%' AND type_name NOT LIKE '%情色%' ORDER BY type_name, type_id"
   ).all();
   const seen = new Set(), cls = [];
   for (const r of res.results || []) {
@@ -291,7 +291,12 @@ function isLoopbackHost(host) {
 }
 function isPrivateIpLiteral(host) {
   const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
-  if (h === "::1" || h === "::" || h.startsWith("fe80:") || h.startsWith("fc") && h.includes(":") && /^f[cd][0-9a-f]{2}:/.test(h)) return true;
+  if (h === "::1" || h === "::" || h.startsWith("fe80:") || /^f[cd][0-9a-f]{2}:/i.test(h) || h.startsWith("ff") || h.startsWith("2001:db8:")) return true;
+  // IPv4-mapped IPv6 must not bypass the IPv4 private-range checks.
+  const mapped = h.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
+  if (mapped) return isPrivateIpLiteral(mapped[1]);
+  const mappedHex = h.match(/^::ffff:([\da-f]{1,4}):([\da-f]{1,4})$/i);
+  if (mappedHex) { const a=parseInt(mappedHex[1],16), b=parseInt(mappedHex[2],16); return isPrivateIpLiteral([a>>8,a&255,b>>8,b&255].join('.')); }
   const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (!m) return false;
   const a = +m[1], b = +m[2];
@@ -325,49 +330,41 @@ function validateUpstreamUrl(urlStr, env) {
 async function fetchUpstreamJson(urlStr, env, opts) {
   const timeoutMs = (opts && opts.timeoutMs) || 12000;
   const attempts = (opts && opts.attempts) || 2;
-  let current = String(urlStr);
   let lastErr = null;
   for (let attempt = 1; attempt <= attempts; attempt++) {
+    let current = String(urlStr);
     try {
       for (let hop = 0; hop <= 3; hop++) {
         const bad = validateUpstreamUrl(current, env);
         if (bad) throw new Error("SSRF 防护拦截：" + bad + "（" + current.slice(0, 120) + "）");
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-        let res;
         try {
-          res = await fetch(current, { method: "GET", redirect: "manual", signal: ctrl.signal, headers: { "User-Agent": UPSTREAM_UA, "Accept": "application/json" } });
+          const res = await fetch(current, { method: "GET", redirect: "manual", signal: ctrl.signal, headers: { "User-Agent": UPSTREAM_UA, "Accept": "application/json" } });
+          if (res.status >= 300 && res.status < 400) {
+            const loc = res.headers.get("Location");
+            if (!loc) throw new Error("上游 HTTP " + res.status + "（无重定向目标）");
+            current = new URL(loc, current).toString();
+            continue;
+          }
+          if (!res.ok) throw new Error("上游 HTTP " + res.status);
+          const clen = parseInt(res.headers.get("Content-Length") || "", 10);
+          if (Number.isFinite(clen) && clen > MAX_UPSTREAM_BYTES) throw new Error("上游响应过大，已拦截（>" + MAX_UPSTREAM_BYTES + " 字节）");
+          if (!res.body) return JSON.parse(await res.text());
+          const reader = res.body.getReader(); const chunks = []; let total = 0;
+          for (;;) {
+            const part = await reader.read(); if (part.done) break;
+            total += part.value.length;
+            if (total > MAX_UPSTREAM_BYTES) { try { await reader.cancel(); } catch {} throw new Error("上游响应过大，已拦截（>" + MAX_UPSTREAM_BYTES + " 字节）"); }
+            chunks.push(part.value);
+          }
+          const buf = new Uint8Array(total); let off = 0;
+          for (const c of chunks) { buf.set(c, off); off += c.length; }
+          return JSON.parse(new TextDecoder().decode(buf));
         } finally { clearTimeout(timer); }
-        if (res.status >= 300 && res.status < 400) {
-          const loc = res.headers.get("Location");
-          if (!loc) throw new Error("上游 HTTP " + res.status + "（无重定向目标）");
-          current = new URL(loc, current).toString();
-          continue;
-        }
-        if (!res.ok) throw new Error("上游 HTTP " + res.status);
-        const clen = parseInt(res.headers.get("Content-Length") || "", 10);
-        if (Number.isFinite(clen) && clen > MAX_UPSTREAM_BYTES) throw new Error("上游响应过大，已拦截（>" + MAX_UPSTREAM_BYTES + " 字节）");
-        if (!res.body) return JSON.parse(await res.text());
-        const reader = res.body.getReader();
-        const chunks = [];
-        let total = 0;
-        for (;;) {
-          const part = await reader.read();
-          if (part.done) break;
-          total += part.value.length;
-          if (total > MAX_UPSTREAM_BYTES) { try { await reader.cancel(); } catch {} throw new Error("上游响应过大，已拦截（>" + MAX_UPSTREAM_BYTES + " 字节）"); }
-          chunks.push(part.value);
-        }
-        const buf = new Uint8Array(total);
-        let off = 0;
-        for (const c of chunks) { buf.set(c, off); off += c.length; }
-        return JSON.parse(new TextDecoder().decode(buf));
       }
       throw new Error("重定向次数过多");
-    } catch (e) {
-      lastErr = e;
-      if (attempt < attempts) await sleep(600);
-    }
+    } catch (e) { lastErr = e; if (attempt < attempts) await sleep(600); }
   }
   throw lastErr || new Error("上游请求失败");
 }
@@ -503,14 +500,14 @@ async function searchUpstream(env, wd) {
   if (!wd || ADULT_BLOCK_RE.test(wd)) return;
   let sources = [];
   try { sources = await listSearchableSources(env); } catch { return; }
-  await Promise.allSettled(sources.map(async (source) => {
-    const data = await fetchUpstreamJson(buildUpstreamSearchUrl(source, wd), env, { timeoutMs: 10000, attempts: 1 });
-    const items = extractList(data)
-      .map(normalizeItem)
-      .filter((x) => x && x.source_vod_id !== "" && x.title && !isAdultItem(x) && matchesKeyword(x, wd))
-      .slice(0, 50);
-    if (items.length) await upsertItemsMerged(env, source.id, items);
-  }));
+  for (let i = 0; i < sources.length; i += 4) {
+    const batch = sources.slice(i, i + 4);
+    await Promise.allSettled(batch.map(async (source) => {
+      const data = await fetchUpstreamJson(buildUpstreamSearchUrl(source, wd), env, { timeoutMs: 10000, attempts: 1 });
+      const items = extractList(data).map(normalizeItem).filter((x) => x && x.source_vod_id !== "" && x.title && !isAdultItem(x) && matchesKeyword(x, wd)).slice(0, 50);
+      if (items.length) await upsertItemsMerged(env, source.id, items);
+    }));
+  }
 }
 // 详情兜底：本地没有或无播放地址时去对应源上游拉完整字段入库；纯数字 id 无源信息时并行问全部可搜源
 async function fetchUpstreamDetail(env, source, sourceVodId) {
@@ -659,12 +656,196 @@ function validSourceInput(body, partial, env) {
   if (confirmed) out.rights_confirmed_at = new Date().toISOString();
   return { value: out };
 }
+
+// ---------- 2.0 网页资料采集：只解析公开可访问的 HTML 元数据，不解析/下载视频流 ----------
+function decodeHtml(s) {
+  const cp = (n) => (Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '');
+  return String(s || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#(\d+);/g, (_, n) => cp(Number(n))).replace(/&#x([\da-f]+);/gi, (_, n) => cp(parseInt(n, 16)));
+}
+function isAdultWebMeta(meta) {
+  return ADULT_BLOCK_RE.test([meta && meta.title, meta && meta.description, meta && meta.site_name, meta && meta.media_type].join(' '));
+}
+function validateSearchTemplate(template, baseUrl, env) {
+  const t = str(template).trim();
+  if (!t) return null;
+  if (!t.includes('{keyword}')) return '搜索 URL 模板必须包含 {keyword} 占位符';
+  let u;
+  try { u = new URL(t.replace(/\{keyword\}/g, 'test').replace(/\{page\}/g, '1')); } catch { return '搜索 URL 模板不是合法 URL'; }
+  const bad = validateUpstreamUrl(u.toString(), env);
+  if (bad) return bad;
+  const baseHost = new URL(baseUrl).hostname;
+  if (u.hostname !== baseHost && !u.hostname.endsWith('.' + baseHost)) return '搜索 URL 必须属于采集源域名';
+  return null;
+}
+function stripTags(s) { return decodeHtml(String(s || '').replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()); }
+function htmlMeta(html, key) {
+  const tags = html.match(/<meta\b[^>]*>/gi) || [];
+  for (const tag of tags) {
+    const attrs = {};
+    for (const m of tag.matchAll(/([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) attrs[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? '';
+    if ((attrs.property || attrs.name || '').toLowerCase() === key.toLowerCase() && attrs.content) return decodeHtml(attrs.content);
+  }
+  return '';
+}
+function parseWebMetadata(html, pageUrl) {
+  const out = { title: htmlMeta(html, 'og:title') || htmlMeta(html, 'twitter:title'), description: htmlMeta(html, 'og:description') || htmlMeta(html, 'description') || htmlMeta(html, 'twitter:description'), image_url: htmlMeta(html, 'og:image') || htmlMeta(html, 'twitter:image'), site_name: htmlMeta(html, 'og:site_name'), media_type: '', year: '', director: '', actors: '', duration: '', rating: '', raw: {} };
+  const titleTag = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i); if (!out.title && titleTag) out.title = stripTags(titleTag[1]);
+  const blocks = [...html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)].slice(0, 8);
+  for (const b of blocks) { try { const x = JSON.parse(b[1]); const arr = Array.isArray(x) ? x : (x['@graph'] || [x]); for (const v of arr) { if (!v || typeof v !== 'object') continue; out.raw = v; out.title = out.title || v.name || ''; out.description = out.description || v.description || ''; out.image_url = out.image_url || (typeof v.image === 'string' ? v.image : v.image && (v.image.url || v.image[0])); out.media_type = v['@type'] || ''; out.year = v.datePublished || v.dateCreated || ''; out.director = typeof v.director === 'string' ? v.director : v.director && v.director.name || ''; out.actors = Array.isArray(v.actor) ? v.actor.map(a => typeof a === 'string' ? a : a.name).join('、') : ''; out.duration = v.duration || ''; out.rating = v.aggregateRating && v.aggregateRating.ratingValue || ''; } } catch {} }
+  if (out.image_url) { try { out.image_url = new URL(out.image_url, pageUrl).toString(); } catch { out.image_url = ''; } }
+  out.title = stripTags(out.title).slice(0, 500); out.description = stripTags(out.description).slice(0, 5000);
+  return out;
+}
+async function fetchPublicHtml(url, env) {
+  let current = url;
+  for (let hop = 0; hop <= 3; hop++) {
+    const bad = validateUpstreamUrl(current, env); if (bad) throw new Error('网页地址被安全规则拦截：' + bad);
+    const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 12000);
+    let res, body;
+    try {
+      res = await fetch(current, { redirect: 'manual', signal: ctrl.signal, headers: { 'User-Agent': UPSTREAM_UA, 'Accept': 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5' } });
+      if (res.status >= 300 && res.status < 400) { const loc = res.headers.get('Location'); if (!loc) throw new Error('网页重定向缺少地址'); current = new URL(loc, current).toString(); continue; }
+      if (!res.ok) throw new Error('网页 HTTP ' + res.status);
+      const ct = res.headers.get('Content-Type') || ''; if (ct && !/text\/html|application\/xhtml\+xml/i.test(ct)) throw new Error('目标不是 HTML 网页');
+      const len = Number(res.headers.get('Content-Length') || 0); if (len > MAX_UPSTREAM_BYTES) throw new Error('网页超过 2MB 限制');
+      if (!res.body) { body = await res.text(); if (new TextEncoder().encode(body).length > MAX_UPSTREAM_BYTES) throw new Error('网页超过 2MB 限制'); }
+      else {
+        const reader = res.body.getReader(); const chunks = []; let total = 0;
+        for (;;) { const part = await reader.read(); if (part.done) break; total += part.value.length; if (total > MAX_UPSTREAM_BYTES) { try { await reader.cancel(); } catch {} throw new Error('网页超过 2MB 限制'); } chunks.push(part.value); }
+        const buf = new Uint8Array(total); let off = 0; for (const c of chunks) { buf.set(c, off); off += c.length; }
+        body = new TextDecoder().decode(buf);
+      }
+      return { html: body, finalUrl: current };
+    } finally { clearTimeout(timer); }
+  }
+  throw new Error('网页重定向次数过多');
+}
+async function saveWebItem(env, sourceId, url, meta) {
+  await env.DB.prepare(`INSERT INTO web_items (source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,raw_json,collected_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now')) ON CONFLICT(source_id,canonical_url) DO UPDATE SET title=excluded.title,description=excluded.description,image_url=excluded.image_url,site_name=excluded.site_name,media_type=excluded.media_type,year=excluded.year,director=excluded.director,actors=excluded.actors,duration=excluded.duration,rating=excluded.rating,raw_json=excluded.raw_json,collected_at=datetime('now'),updated_at=datetime('now')`)
+    .bind(sourceId, url, meta.title, meta.description, meta.image_url, meta.site_name, meta.media_type, String(meta.year || '').slice(0, 30), meta.director, meta.actors, String(meta.duration || '').slice(0, 80), String(meta.rating || '').slice(0, 40), JSON.stringify(meta.raw || {}).slice(0, 12000)).run();
+}
+async function collectOneWebUrl(env, source, url, taskId) {
+  const u = new URL(url); const base = new URL(source.base_url);
+  if (u.hostname !== base.hostname && !u.hostname.endsWith('.' + base.hostname)) throw new Error('导入网址必须属于该采集源域名');
+  const page = await fetchPublicHtml(url, env); const finalHost = new URL(page.finalUrl).hostname;
+  if (finalHost !== base.hostname && !finalHost.endsWith('.' + base.hostname)) throw new Error('网页重定向到了采集源域名之外，已拒绝');
+  const meta = parseWebMetadata(page.html, page.finalUrl);
+  if (!meta.title) throw new Error('页面未发现可识别的标题元数据');
+  if (isAdultWebMeta(meta)) throw new Error('命中成人/伦理/三级/色情/情色硬排除，未入库');
+  await saveWebItem(env, source.id, page.finalUrl, meta);
+  await env.DB.prepare("INSERT INTO collection_logs (task_id,source_id,url,status,title,message) VALUES (?,?,?,'success',?,'网页资料已更新')").bind(taskId, source.id, page.finalUrl, meta.title).run();
+  return { url: page.finalUrl, title: meta.title };
+}
+async function runWebTask(env, taskId) {
+  const task = await env.DB.prepare("SELECT * FROM collection_tasks WHERE id=?").bind(taskId).first(); if (!task || task.status === 'success') return;
+  await env.DB.prepare("UPDATE collection_tasks SET status='running',started_at=datetime('now'),attempts=attempts+1 WHERE id=?").bind(taskId).run();
+  try {
+    const payload = JSON.parse(task.payload || '{}'); const source = await env.DB.prepare('SELECT * FROM web_sources WHERE id=?').bind(task.source_id).first(); if (!source || !source.enabled) throw new Error('采集源不存在或已停用');
+    let urls = payload.urls || [];
+    if (task.task_type === 'search') {
+      if (!source.search_url_template || !payload.keyword) throw new Error('该来源未配置关键词搜索 URL 模板');
+      if (ADULT_BLOCK_RE.test(payload.keyword)) throw new Error('成人/伦理/三级/色情/情色关键词不采集');
+      const searchUrl = source.search_url_template.replace(/\{keyword\}/g, encodeURIComponent(payload.keyword)).replace(/\{page\}/g, '1');
+      const searchHost = new URL(searchUrl).hostname; const sourceHost = new URL(source.base_url).hostname;
+      if (searchHost !== sourceHost && !searchHost.endsWith('.' + sourceHost)) throw new Error('搜索 URL 必须属于采集源域名');
+      const page = await fetchPublicHtml(searchUrl, env); const finalSearchHost = new URL(page.finalUrl).hostname;
+      if (finalSearchHost !== sourceHost && !finalSearchHost.endsWith('.' + sourceHost)) throw new Error('搜索页重定向到了采集源域名之外');
+      const links = [...page.html.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
+      urls = links.map(m => { try { return new URL(decodeHtml(m[1]), page.finalUrl).toString(); } catch { return ''; } }).filter(x => x && new URL(x).hostname === new URL(source.base_url).hostname && /(?:\.(?:html?|shtml)(?:[?#]|$)|\/v_|\/x\/cover\/|\/v\/)/i.test(x)).slice(0, 30);
+      if (!urls.length) throw new Error('搜索页没有识别到详情页链接；可改用批量网址导入');
+    }
+    // 单次执行最多采 20 个网址（Worker 子请求预算），剩余自动排成新任务由 Cron 继续，避免 100 条一口气打爆。
+    const allUrls = [...new Set(urls.map((x) => str(x).trim()).filter(Boolean))].slice(0, 100);
+    const batch = allUrls.slice(0, 20); const rest = allUrls.slice(20);
+    if (rest.length) await env.DB.prepare("INSERT INTO collection_tasks (source_id,task_type,payload) VALUES (?,'import',?)").bind(source.id, JSON.stringify({ urls: rest })).run();
+    const results = []; for (const u of batch) { try { results.push(await collectOneWebUrl(env, source, u, taskId)); } catch (e) { await env.DB.prepare("INSERT INTO collection_logs (task_id,source_id,url,status,message) VALUES (?,?,?,'failed',?)").bind(taskId, source.id, String(u).slice(0, 2000), String(e.message || e).slice(0, 1000)).run(); } await sleep(250); }
+    if (!results.length && !rest.length) throw new Error('本任务没有成功采集到影视资料');
+    await env.DB.prepare("UPDATE web_sources SET last_collect_at=datetime('now'),last_error='',updated_at=datetime('now') WHERE id=?").bind(source.id).run();
+    await env.DB.prepare("UPDATE collection_tasks SET status='success',finished_at=datetime('now'),error='' WHERE id=?").bind(taskId).run();
+  } catch (e) {
+    const msg = String(e.message || e).slice(0, 1000); await env.DB.prepare("UPDATE collection_tasks SET status=CASE WHEN attempts<max_attempts THEN 'queued' ELSE 'failed' END,error=?,finished_at=datetime('now') WHERE id=?").bind(msg, taskId).run();
+    if (task.source_id) await env.DB.prepare('UPDATE web_sources SET last_error=? WHERE id=?').bind(msg, task.source_id).run();
+  }
+}
+async function queueWebTask(env, ctx, sourceId, type, payload) {
+  const r = await env.DB.prepare("INSERT INTO collection_tasks (source_id,task_type,payload) VALUES (?,?,?)").bind(sourceId, type, JSON.stringify(payload)).run();
+  const id = r.meta.last_row_id; if (ctx && ctx.waitUntil) ctx.waitUntil(runWebTask(env, id));
+  return { task_id: id, status: 'queued' };
+}
+
+async function runWebMaintenance(env) {
+  // 卡死的 running 任务（Worker 中途被杀）超过 30 分钟放回队列，避免永远堵住。
+  try { await env.DB.prepare("UPDATE collection_tasks SET status='queued' WHERE status='running' AND started_at IS NOT NULL AND datetime(started_at, '+30 minutes') <= datetime('now')").run(); } catch {}
+  // 每轮最多处理 2 个待办任务（每任务最多 20 网址），避免单次 Cron 占满 Worker 子请求预算。
+  const pending = await env.DB.prepare("SELECT id FROM collection_tasks WHERE status='queued' ORDER BY id LIMIT 2").all();
+  for (const row of (pending.results || [])) await runWebTask(env, row.id);
+  // 到期来源按已入库详情页 URL 做轻量复查；每轮最多新建 2 个来源任务。
+  const due = await env.DB.prepare("SELECT s.id FROM web_sources s WHERE s.enabled=1 AND (s.last_collect_at IS NULL OR datetime(s.last_collect_at, '+' || s.interval_minutes || ' minutes') <= datetime('now')) AND EXISTS (SELECT 1 FROM web_items w WHERE w.source_id=s.id) AND NOT EXISTS (SELECT 1 FROM collection_tasks t WHERE t.source_id=s.id AND t.status IN ('queued','running')) ORDER BY COALESCE(s.last_collect_at,'1970-01-01') LIMIT 2").all();
+  for (const row of (due.results || [])) {
+    const urls = await env.DB.prepare('SELECT canonical_url FROM web_items WHERE source_id=? ORDER BY updated_at ASC LIMIT 5').bind(row.id).all();
+    const list = (urls.results || []).map(x => x.canonical_url);
+    if (list.length) { const r = await env.DB.prepare("INSERT INTO collection_tasks (source_id,task_type,payload) VALUES (?,'import',?)").bind(row.id, JSON.stringify({urls:list})).run(); await runWebTask(env,r.meta.last_row_id); }
+  }
+}
+
 async function handleAdmin(env, req, url, ctx) {
   const auth = await adminAuth(env, req);
   if (!auth.ok) return json({ error: auth.msg }, auth.status);
   requireDb(env);
   const path = url.pathname;
   const method = req.method.toUpperCase();
+
+
+  if (path === "/api/admin/web-sources" && method === "GET") {
+    const r = await env.DB.prepare('SELECT * FROM web_sources ORDER BY id DESC').all(); return json({ sources: r.results || [] });
+  }
+  if (path === "/api/admin/web-sources" && method === "POST") {
+    const b = await readJsonBody(req); const name = str(b.name).trim(); const base = str(b.base_url).trim();
+    if (!name || !base) return json({ error: '来源名称和网站主页必填' }, 400);
+    const bad = validateUpstreamUrl(base, env); if (bad) return json({ error: bad }, 400);
+    if (!(b.rights_confirmed === true || b.rights_confirmed === 1)) return json({ error: '请确认你有权采集该网站公开资料' }, 400);
+    let normalized; try { const u = new URL(base); normalized = u.origin; } catch { return json({ error: '网站主页 URL 无效' }, 400); }
+    const badTpl = validateSearchTemplate(b.search_url_template, normalized, env); if (badTpl) return json({ error: badTpl }, 400);
+    try { const r = await env.DB.prepare('INSERT INTO web_sources (name,site_key,base_url,search_url_template,enabled,interval_minutes,rights_confirmed_at) VALUES (?,?,?,?,?,?,datetime(\'now\'))').bind(name.slice(0,160), str(b.site_key || 'generic').slice(0,40), normalized, str(b.search_url_template).slice(0,2000), b.enabled === false ? 0 : 1, clampInt(b.interval_minutes,1440,60,10080)).run(); return json({ source: await env.DB.prepare('SELECT * FROM web_sources WHERE id=?').bind(r.meta.last_row_id).first() },201); } catch (e) { return json({ error: '来源保存失败（可能已存在）：' + e.message },400); }
+  }
+  const webSourceMatch = path.match(/^\/api\/admin\/web-sources\/(\d+)$/);
+  if (webSourceMatch) {
+    const sid = Number(webSourceMatch[1]);
+    const existing = await env.DB.prepare('SELECT * FROM web_sources WHERE id=?').bind(sid).first();
+    if (!existing) return json({ error: '网页采集源不存在' },404);
+    if (method === 'PATCH' || method === 'PUT') {
+      const b = await readJsonBody(req); const sets=[]; const vals=[];
+      if (b.name !== undefined) { if (!str(b.name).trim()) return json({error:'来源名称不能为空'},400); sets.push('name=?'); vals.push(str(b.name).trim().slice(0,160)); }
+      if (b.search_url_template !== undefined) { const badTpl = validateSearchTemplate(b.search_url_template, existing.base_url, env); if (badTpl) return json({error:badTpl},400); sets.push('search_url_template=?'); vals.push(str(b.search_url_template).slice(0,2000)); }
+      if (b.enabled !== undefined) { sets.push('enabled=?'); vals.push(b.enabled ? 1 : 0); }
+      if (b.interval_minutes !== undefined) { sets.push('interval_minutes=?'); vals.push(clampInt(b.interval_minutes,1440,60,10080)); }
+      if (sets.length) { vals.push(sid); await env.DB.prepare('UPDATE web_sources SET '+sets.join(',')+",updated_at=datetime('now') WHERE id=?").bind(...vals).run(); }
+      return json({source:await env.DB.prepare('SELECT * FROM web_sources WHERE id=?').bind(sid).first()});
+    }
+    if (method === 'DELETE') { await env.DB.batch([env.DB.prepare('DELETE FROM web_items WHERE source_id=?').bind(sid), env.DB.prepare('DELETE FROM collection_tasks WHERE source_id=?').bind(sid), env.DB.prepare('DELETE FROM web_sources WHERE id=?').bind(sid)]); return json({deleted:sid}); }
+  }
+  if (path === "/api/admin/web-import" && method === "POST") {
+    const b = await readJsonBody(req); const sourceId = clampInt(b.source_id,0,1,2147483647); const urls = Array.isArray(b.urls) ? [...new Set(b.urls.map(x=>str(x).trim()).filter(Boolean))].slice(0,100) : [];
+    if (!sourceId || !urls.length) return json({ error: '请提供 source_id 和 urls（最多 100 条）' },400);
+    const source = await env.DB.prepare('SELECT * FROM web_sources WHERE id=? AND enabled=1').bind(sourceId).first(); if (!source) return json({ error: '采集源不存在或已停用' },404);
+    for (const u of urls) { const bad=validateUpstreamUrl(u,env); if (bad) return json({error:'网址不安全：'+bad},400); }
+    return json(await queueWebTask(env,ctx,sourceId,'import',{urls}),202);
+  }
+  if (path === "/api/admin/web-search" && method === "POST") {
+    const b=await readJsonBody(req); const sourceId=clampInt(b.source_id,0,1,2147483647); const keyword=str(b.keyword).trim().slice(0,100); if(!sourceId||!keyword) return json({error:'请提供来源和搜索关键词'},400); if(ADULT_BLOCK_RE.test(keyword)) return json({error:'成人/伦理/三级/色情/情色关键词不采集'},400);
+    const source=await env.DB.prepare('SELECT * FROM web_sources WHERE id=? AND enabled=1').bind(sourceId).first(); if(!source) return json({error:'采集源不存在或已停用'},404); if(!source.search_url_template) return json({error:'该来源尚未配置搜索 URL 模板'},400);
+    return json(await queueWebTask(env,ctx,sourceId,'search',{keyword}),202);
+  }
+  if (path === "/api/admin/web-items" && method === "GET") {
+    const q=str(url.searchParams.get('q')).trim().slice(0,100); const limit=clampInt(url.searchParams.get('limit'),50,1,100); const noAdult="w.title NOT LIKE '%成人%' AND w.title NOT LIKE '%伦理%' AND w.title NOT LIKE '%三级%' AND w.title NOT LIKE '%色情%' AND w.title NOT LIKE '%情色%' AND w.description NOT LIKE '%成人%' AND w.description NOT LIKE '%伦理%' AND w.description NOT LIKE '%三级%' AND w.description NOT LIKE '%色情%' AND w.description NOT LIKE '%情色%'"; const r=q ? await env.DB.prepare('SELECT w.*,s.name AS source_name FROM web_items w JOIN web_sources s ON s.id=w.source_id WHERE ('+noAdult+') AND (w.title LIKE ? OR w.description LIKE ?) ORDER BY w.updated_at DESC LIMIT ?').bind('%'+q+'%','%'+q+'%',limit).all() : await env.DB.prepare('SELECT w.*,s.name AS source_name FROM web_items w JOIN web_sources s ON s.id=w.source_id WHERE '+noAdult+' ORDER BY w.updated_at DESC LIMIT ?').bind(limit).all(); return json({items:r.results||[]});
+  }
+  if (path === "/api/admin/web-tasks" && method === "GET") {
+    const limit=clampInt(url.searchParams.get('limit'),50,1,100); const r=await env.DB.prepare('SELECT * FROM collection_tasks ORDER BY id DESC LIMIT ?').bind(limit).all(); return json({tasks:r.results||[]});
+  }
+  if (path === "/api/admin/web-logs" && method === "GET") {
+    const limit=clampInt(url.searchParams.get('limit'),50,1,100); const r=await env.DB.prepare('SELECT * FROM collection_logs ORDER BY id DESC LIMIT ?').bind(limit).all(); return json({logs:r.results||[]});
+  }
 
   if (path === "/api/admin/stats" && method === "GET") {
     const itemsRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items").first();
@@ -1210,6 +1391,25 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <p class="ok" id="syncMsg"></p>
 </div>
 
+<div class="card grad">
+<h2>2.0 网页影视资料采集</h2>
+<p>添加网站主页和可公开访问的搜索 URL 模板。模板里用 <b>{keyword}</b> 代表关键词、<b>{page}</b> 代表页码。示例仅是格式示意，需按网站实际公开搜索地址填写。采集器只读取页面标题、简介、海报及公开结构化资料，不提取视频播放流。</p>
+<div class="row"><input id="webName" placeholder="网站名称，如爱奇艺" style="flex:1;min-width:140px"><input id="webBase" placeholder="网站主页 https://www.example.com" style="flex:2;min-width:220px"></div>
+<div class="row"><select id="webKey"><option value="generic">通用网页</option><option value="iqiyi">爱奇艺页面</option><option value="tencent">腾讯视频页面</option><option value="youku">优酷页面</option></select><input id="webSearchTemplate" placeholder="搜索 URL 模板（可留空）如 https://example.com/search?key={keyword}" style="flex:1;min-width:260px"></div>
+<label class="chk"><input id="webRights" type="checkbox"><span>我确认只采集我有权访问和使用的公开网页资料，并遵守网站条款；不绕过登录、付费、验证码或 DRM。</span></label>
+<div class="row"><button class="btn pri" id="addWebSource" type="button">添加网页采集源</button><button class="btn" id="reloadWeb" type="button">刷新网页库</button></div>
+<div id="webSources"></div>
+<h2 style="margin-top:18px">批量导入影视详情页网址</h2>
+<p>每行一个详情页 URL，最多 100 条；网址需属于上面选定的采集源域名。</p>
+<div class="row"><select id="webSourceSelect" style="flex:1;min-width:160px"><option value="">先添加网页采集源</option></select></div>
+<textarea id="webUrls" rows="5" placeholder="https://www.example.com/movie/123.html
+https://www.example.com/movie/456.html"></textarea>
+<div class="row"><button class="btn pri" id="startWebImport" type="button">开始批量采集</button><input id="webKeyword" placeholder="关键词搜索" style="flex:1;min-width:130px"><button class="btn" id="startWebSearch" type="button">搜索并采集</button></div>
+<pre id="webResult">网页采集结果、任务状态和影视资料会显示在这里</pre>
+<h2 style="margin-top:18px">最近网页采集任务 / 日志</h2><pre id="webTasks">—</pre>
+<h2 style="margin-top:18px">已采集网页资料</h2><div id="webItems"></div>
+</div>
+
 <div class="card">
 <h2>最近同步日志</h2>
 <pre id="logs">—</pre>
@@ -1365,6 +1565,31 @@ document.getElementById('importCsv').addEventListener('click',function(){
     loadAll();
   }).catch(function(e){ showErr(e.message); });
 });
+function webApi(path, opts){ return api(path,opts); }
+function loadWebSources(){
+  webApi('/api/admin/web-sources').then(function(d){
+    var box=document.getElementById('webSources'), sel=document.getElementById('webSourceSelect'); box.textContent=''; sel.textContent='';
+    (d.sources||[]).forEach(function(src){ var o=document.createElement('option'); o.value=src.id; o.textContent='#'+src.id+' '+src.name; sel.appendChild(o);
+      var row=document.createElement('div'); row.className='src'; var h=document.createElement('div'); h.className='nm'; h.textContent=src.name+' · '+(src.enabled?'启用':'停用'); row.appendChild(h);
+      var u=document.createElement('div'); u.className='url'; u.textContent=src.base_url; row.appendChild(u);
+      var m=document.createElement('div'); m.className='meta'; m.textContent='上次采集：'+(src.last_collect_at||'尚未采集')+' · 更新周期 '+src.interval_minutes+' 分钟'+(src.last_error?' · '+src.last_error:''); row.appendChild(m);
+      var b=document.createElement('button'); b.className='btn'; b.type='button'; b.textContent=src.enabled?'停用':'启用'; b.onclick=function(){ webApi('/api/admin/web-sources/'+src.id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!src.enabled})}).then(loadWebSources).catch(function(e){showErr(e.message);}); }; row.appendChild(b);
+      var del=document.createElement('button'); del.className='btn del'; del.type='button'; del.textContent='删除'; del.onclick=function(){ if(confirm('删除这个网页源及其采集资料？')) webApi('/api/admin/web-sources/'+src.id,{method:'DELETE'}).then(loadWebSources).then(loadWebItems).catch(function(e){showErr(e.message);}); }; row.appendChild(del); box.appendChild(row);
+    }); if(!(d.sources||[]).length){ box.textContent='还没有网页采集源'; sel.innerHTML='<option value="">先添加网页采集源</option>'; }
+  }).catch(function(e){showErr(e.message);});
+}
+function loadWebItems(){
+  webApi('/api/admin/web-items?limit=30').then(function(d){ var box=document.getElementById('webItems'); box.textContent=''; (d.items||[]).forEach(function(it){ var row=document.createElement('div'); row.className='src'; var t=document.createElement('div'); t.className='nm'; t.textContent=it.title||'未命名页面'; row.appendChild(t); var p=document.createElement('div'); p.className='url'; p.textContent=(it.year||'')+' · '+(it.source_name||'')+' · '+it.canonical_url; row.appendChild(p); if(it.description){var desc=document.createElement('div');desc.className='meta';desc.textContent=it.description.slice(0,220);row.appendChild(desc);} box.appendChild(row); }); if(!(d.items||[]).length) box.textContent='暂无采集资料'; }).catch(function(e){showErr(e.message);});
+}
+document.getElementById('addWebSource').addEventListener('click',function(){
+  var body={name:document.getElementById('webName').value.trim(),base_url:document.getElementById('webBase').value.trim(),site_key:document.getElementById('webKey').value,search_url_template:document.getElementById('webSearchTemplate').value.trim(),rights_confirmed:document.getElementById('webRights').checked};
+  webApi('/api/admin/web-sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(){document.getElementById('webName').value='';document.getElementById('webBase').value='';document.getElementById('webSearchTemplate').value='';document.getElementById('webRights').checked=false;loadWebSources();}).catch(function(e){showErr(e.message);});
+});
+document.getElementById('startWebImport').addEventListener('click',function(){ var urls=document.getElementById('webUrls').value.split(/\\r?\\n/).map(function(x){return x.trim();}).filter(Boolean); var sid=Number(document.getElementById('webSourceSelect').value); if(!sid||!urls.length){showErr('先选择网页采集源，并粘贴详情页网址');return;} webApi('/api/admin/web-import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,urls:urls})}).then(function(d){document.getElementById('webResult').textContent='任务已创建：#'+d.task_id+'。采集完成后点击刷新网页库。';}).catch(function(e){showErr(e.message);}); });
+document.getElementById('startWebSearch').addEventListener('click',function(){ var sid=Number(document.getElementById('webSourceSelect').value), keyword=document.getElementById('webKeyword').value.trim(); if(!sid||!keyword){showErr('先选择来源并输入关键词');return;} webApi('/api/admin/web-search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,keyword:keyword})}).then(function(d){document.getElementById('webResult').textContent='搜索采集任务已创建：#'+d.task_id+'。完成后刷新网页库。';}).catch(function(e){showErr(e.message);}); });
+function loadWebTasks(){ Promise.all([webApi('/api/admin/web-tasks?limit=10'),webApi('/api/admin/web-logs?limit=10')]).then(function(a){ var lines=(a[0].tasks||[]).map(function(t){return '任务#'+t.id+' '+t.task_type+' '+t.status+(t.error?' · '+t.error:'');}); var logs=(a[1].logs||[]).map(function(l){return l.status+' '+(l.title||l.url||'')+(l.message?' · '+l.message:'');}); document.getElementById('webTasks').textContent=(lines.concat(logs).join('\n')||'暂无任务'); }).catch(function(e){showErr(e.message);}); }
+document.getElementById('reloadWeb').addEventListener('click',function(){loadWebSources();loadWebItems();loadWebTasks();});
+loadWebSources(); loadWebItems(); loadWebTasks();
 loadAll();
 </script></body></html>`;
 }
@@ -1454,6 +1679,7 @@ export default {
       try {
         requireDb(env);
         await syncCronBatch(env);
+        await runWebMaintenance(env);
       } catch (e) {
         console.error("zxys-collect scheduled sync failed", e && e.message ? e.message : e);
       }

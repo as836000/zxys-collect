@@ -209,5 +209,24 @@ check("new password login ok", newPwLogin.status === 200, "got " + newPwLogin.st
 const pwRestore = await req("POST", "/api/admin/password", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ new_password: TOKEN, confirm_password: TOKEN }) });
 check("password restore ok", pwRestore.status === 200, "got " + pwRestore.status);
 
+// 2.0 网页采集：建源/模板校验/批量导入/成人页过滤/关键词搜索/删除清理
+const webBadTpl = await req("POST", "/api/admin/web-sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "x", base_url: "http://127.0.0.1:8788", search_url_template: "http://127.0.0.1:8788/web/search", rights_confirmed: true }) });
+check("web template without {keyword} -> 400", webBadTpl.status === 400, "got " + webBadTpl.status);
+const webSrc = await req("POST", "/api/admin/web-sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "假网页源", base_url: "http://127.0.0.1:8788", search_url_template: "http://127.0.0.1:8788/web/search?q={keyword}", rights_confirmed: true }) });
+const webSid = webSrc.data.source && webSrc.data.source.id;
+check("web source created", webSrc.status === 201 && !!webSid, JSON.stringify(webSrc.data).slice(0, 160));
+const webAdultKw = await req("POST", "/api/admin/web-search", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, keyword: "成人" }) });
+check("web adult keyword -> 400", webAdultKw.status === 400, "got " + webAdultKw.status);
+await req("POST", "/api/admin/web-import", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, urls: ["http://127.0.0.1:8788/web/detail.html", "http://127.0.0.1:8788/web/adult.html"] }) });
+let webItems = [];
+for (let i = 0; i < 20 && !webItems.length; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
+check("web import collected 1, adult page filtered", webItems.length === 1 && webItems[0].title === "网页测试片", JSON.stringify(webItems).slice(0, 200));
+await req("POST", "/api/admin/web-search", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, keyword: "测试" }) });
+for (let i = 0; i < 20 && webItems.length < 2; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
+check("web search collected detail2", webItems.length === 2, JSON.stringify(webItems.map((x) => x.canonical_url)));
+const webDel = await req("DELETE", "/api/admin/web-sources/" + webSid, { auth: "bearer" });
+const webAfterDel = await req("GET", "/api/admin/web-items", { auth: "bearer" });
+check("web delete cleans items", webDel.status === 200 && (webAfterDel.data.items || []).length === 0, JSON.stringify(webAfterDel.data).slice(0, 120));
+
 console.log("SMOKE_RESULT passed=" + passed + " failed=" + failed);
 process.exit(failed ? 1 : 0);

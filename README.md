@@ -1,6 +1,6 @@
-# zxys-collect（个人影视目录）
+# zxys-collect 2.0（个人影视目录 + 网页资料采集）
 
-个人自用的影视目录采集站：定时从**你自行配置且有权使用的接口**拉取目录元数据（片名、海报、分类、年份、简介、线路与集数地址等字段），去重存入 Cloudflare D1，再输出与播放器壳 [zxys-multiplatform](https://github.com/as836000/zxys-multiplatform) 兼容的 MacCMS provide 接口。壳里导入本站带令牌的地址即可浏览搜索播放。
+个人自用的影视目录采集站：保留原有 MacCMS / 通用 JSON 接口采集，并新增网页公开影视资料采集、批量网址导入、关键词搜索模板、任务队列、采集日志与自动复查。定时从**你自行配置且有权使用的接口**拉取目录元数据（片名、海报、分类、年份、简介、线路与集数地址等字段），去重存入 Cloudflare D1，再输出与播放器壳 [zxys-multiplatform](https://github.com/as836000/zxys-multiplatform) 兼容的 MacCMS provide 接口。壳里导入本站带令牌的地址即可浏览搜索播放。
 
 ## 边界（必须知道的红线）
 
@@ -82,6 +82,37 @@ curl "https://your-worker.example.com/api.php/provide/vod/?ac=detail&ids=1:101&t
 
 后台「CSV 批量导入」：表头 `序号,资源名称,类型,地址,状态`；每行截取第一段 http(s) 地址并去掉重复的括号尾缀；无可用地址的行跳过并逐行回显（不编造补全）；按清洗后地址去重（文件内 + 库内）；按路径自动分类建源；导入时间记入 `rights_confirmed_at`（导入动作本身即权利确认，界面有明确提示）；响应回显导入/跳过/重复数与 `by_kind`。原始 CSV 只在后台导入，**不要 commit 进仓库**；仓库测试夹具只有虚构的本地假地址示例行。
 
+## 2.0 网页采集功能
+
+新增数据库迁移 `0003_web_collection.sql`，首次升级时务必执行全部迁移（旧库只执行新增的 0003）：
+
+```bash
+npx wrangler d1 migrations apply zxys-collect --remote
+```
+
+后台 `/admin` 新增「2.0 网页影视资料采集」区域：
+
+1. 添加网站名称和网站主页，例如你正常浏览时使用的爱奇艺/腾讯视频网站主页；
+2. 可填写该网站公开搜索页 URL 模板，模板占位符为 `{keyword}` 和 `{page}`。不同站点搜索 URL 结构不同，需要按浏览器地址栏里实际可访问的搜索 URL 填写；
+3. 每行粘贴一个详情页 URL，最多 100 条，批量导入；也可以提交关键词搜索任务；
+4. 网页库保存标题、简介、海报、网站名、年份、导演、演员、时长、评分（页面实际公开提供时才会有）；重复网址会更新，不重复建条目；
+5. 任务、日志和网页资料可在后台查看。Cron 每 30 分钟处理少量待办任务，并按来源更新周期复查已采集页面。
+
+采集器先读取 Open Graph / Twitter meta / JSON-LD / HTML title 等公开页面元数据。网站改版、页面仅由复杂脚本动态渲染、需要登录态才能看到的内容，可能无法提取；这类情况可继续使用你已经登录后复制出的详情页 URL，但 Worker 端不会继承你浏览器的登录 Cookie。爱奇艺、腾讯视频等没有提供给你的官方 API 凭据或接口文档时，不能保证自动搜索结果或完整字段稳定可用。
+
+**播放线路与网页资料分开管理。** 原有 MacCMS / 通用 JSON 来源继续负责合法授权的播放线路字段和播放器壳订阅输出；网页采集只保存公开影视资料，不会从网页提取受保护的视频流，也不会绕过会员、登录、验证码或 DRM。网页库条目不会自动变成可播放的 MacCMS 条目，必须由你另行配置有权使用的播放接口来源。
+
+新增管理 API（均需后台会话或 Bearer 管理口令）：
+
+- `GET/POST /api/admin/web-sources`：网页来源列表 / 新增；新增 JSON 字段 `name`、`base_url`、`site_key`、`search_url_template`、`rights_confirmed:true`。
+- `PATCH/DELETE /api/admin/web-sources/{id}`：停用/启用或删除网页来源。
+- `POST /api/admin/web-import`：JSON `{ "source_id": 1, "urls": ["https://..."] }`。
+- `POST /api/admin/web-search`：JSON `{ "source_id": 1, "keyword": "关键词" }`。
+- `GET /api/admin/web-items?q=关键词&limit=50`：查询网页资料库。
+- `GET /api/admin/web-tasks`、`GET /api/admin/web-logs`：任务和日志。
+
+任务处理受 Worker 执行时限、站点访问规则、网页大小（2MB）和每批数量限制。若站点拒绝自动访问、返回验证码或登录墙，系统会记录失败，不尝试规避。
+
 ## Cloudflare 免费档与 Cron 分片
 
 已按官方文档核对（2026-12-17 查，见方案文档合规章节链接）：Workers 100k 请求/日、单请求子请求 50、Cron 5 个/账号；D1 读 500 万行/日、写 10 万行/日、单库 500MB。
@@ -109,7 +140,8 @@ cp .dev.vars.example .dev.vars   # 填本地测试口令，并加 ALLOW_LOCAL_UP
 npx wrangler d1 migrations apply zxys-collect --local
 npm run mock                      # 假上游 127.0.0.1:8788（虚构数据，另开终端）
 npm run dev                       # 本地 Worker 127.0.0.1:8787（另开终端）
-node test/smoke.mjs               # 全套冒烟：登录/限流口径、CSV、同步去重、壳输出、订阅轮换、SSRF 拦截、页面标记
+node --check src/index.js         # JavaScript 语法检查
+node test/smoke.mjs               # 原系统冒烟：登录/限流口径、CSV、同步去重、壳输出、订阅轮换、SSRF 拦截、页面标记
 npm run dry-run                   # wrangler 打包干跑验证
 ```
 

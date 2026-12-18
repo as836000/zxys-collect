@@ -103,6 +103,14 @@ const server = http.createServer((req, res) => {
     return sendJson(res, { code: 0, msg: "nonstandard shape", data: [{ foo: "bar" }] });
   }
 
+  if (path.startsWith("/web/")) {
+    const html = (title, desc) => `<!doctype html><html><head><title>${title}</title><meta property="og:title" content="${title}"><meta property="og:description" content="${desc}"><meta property="og:image" content="/poster.jpg"><script type="application/ld+json">{"@type":"Movie","name":"${title}","datePublished":"2026-01-01","director":{"name":"测试导演"},"actor":[{"name":"测试演员"}]}</script></head><body>${title}</body></html>`;
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    if (path.includes("adult")) return res.end(html("成人测试页", "应被硬排除"));
+    if (path.includes("search")) return res.end(`<!doctype html><html><head><title>搜索</title></head><body><a href="/web/detail2.html">详情二</a></body></html>`);
+    return res.end(html("网页测试片", "虚构网页简介"));
+  }
+
   if (path.includes("redir-private")) {
     res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
     return res.end();

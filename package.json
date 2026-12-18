@@ -1,9 +1,9 @@
 {
   "name": "zxys-collect",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Cloudflare Worker + D1 影视目录采集站（只存元数据，不存视频文件）",
+  "description": "Cloudflare Workers + D1 影视目录与网页公开资料采集管理系统",
   "scripts": {
     "dev": "wrangler dev --local --port 8787",
     "dry-run": "wrangler deploy --dry-run --outdir dist-test",
