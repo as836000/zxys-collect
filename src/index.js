@@ -308,7 +308,7 @@ function toVod(row, detail) {
 const CMS_MAX_LIMIT = 30;
 const ITEM_LIST_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,actor,director,source_time,play_from,(play_url<>'') AS has_play,check_status,check_fails,checked_at";
 const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time,check_status,check_fails,checked_at";
-const WEB_COLS = "id,source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,collected_at,updated_at,matched_source_id,matched_vod_id,matched_at";
+const WEB_COLS = "id,source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,collected_at,updated_at,matched_source_id,matched_vod_id,matched_at,play_from,play_url,play_fetched_at";
 // ---------- 网页资料合并进 App 输出 ----------
 // 匹配：规范化片名（去空格/标点）相等 + 季数兼容（一方没写季数可配，第一季≠第二季）+ 年份兼容（都有则须相等）。
 // 匹配上：网页资料补全/升级海报、简介、演员导演、评分，不冲播放地址；未匹配：以 web:<id> 进搜索/首页，详情现搜补播放。
@@ -1256,10 +1256,13 @@ async function resolveWebDetail(env, webId) {
     await persistWebMatch(env, w, matched);
     const vod = toVod(mergeWebIntoRow(matched, w), true);
     await mergeSameTitleLines(env, matched, vod);
+    await appendWebPlayLines(env, vod, [w]);
     if (!vod.vod_play_url && !str(vod.vod_remarks).includes("暂无")) vod.vod_remarks = (vod.vod_remarks ? vod.vod_remarks + " · " : "") + "暂无播放源";
     return vod;
   }
-  return toWebVod(w, true);
+  const webVod = toWebVod(w, true);
+  await appendWebPlayLines(env, webVod, [w]);
+  return webVod;
 }
 // 详情合并同片其他源的线路：播放器点开一条就能在详情里换到能播的线，不用退回搜索换条目。
 // 顺序：能播条目的线在前；同条目内 m3u8 直链线优先于分享页线（分享页靠嗅探、常失败）。
@@ -1333,6 +1336,7 @@ async function resolveDetail(env, idsParam) {
       if (!webCands) webCands = await queryWebForRows(env, [row]);
       const vod = toVod(enrichRowWithWeb(row, webCands), true);
       await mergeSameTitleLines(env, row, vod);
+      await appendWebPlayLines(env, vod, (webCands || []).filter((w) => titlesMatch(row.title, w.title) && yearsCompatible(row.year, w.year)));
       if (!vod.vod_play_url) {
         // 只有量子死线：现搜上游补如意条目再合并线路
         try { await searchUpstream(env, coreTitle(row.title)); await mergeSameTitleLines(env, row, vod); } catch {}
@@ -1607,6 +1611,117 @@ async function fetchPublicHtml(url, env) {
   }
   throw new Error('网页重定向次数过多');
 }
+
+// ---------- 网页源播放线路（MacCMS 类站，如小宝：详情页 sid 分组/nid 集数，播放页 player_aaaa 藏 m3u8）----------
+// 按需抓：详情时才抓，抓到存 web_items 缓存复用（有线 7 天、无线 1 天负缓存），同片不重复抓；失败不影响现有线路。
+function isMaccmsWebItem(w) {
+  try { return /\/vod\/detail\/id\/\d+/i.test(new URL(w.canonical_url).pathname); } catch { return false; }
+}
+function decodePlayerUrl(u, encrypt) {
+  let out = str(u).trim();
+  try {
+    if (encrypt === 1) out = decodeURIComponent(out);
+    else if (encrypt === 2) out = decodeURIComponent(atob(out));
+  } catch {}
+  return out;
+}
+function parsePlayerAaaa(html) {
+  const m = String(html || "").match(/player_aaaa\s*=\s*(\{[\s\S]*?\})\s*(?:<\/script>|;|\n)/);
+  if (!m) return null;
+  try {
+    const d = JSON.parse(m[1]);
+    const enc = Number(d.encrypt) || 0;
+    return { from: str(d.from), url: decodePlayerUrl(d.url, enc), url_next: decodePlayerUrl(d.url_next, enc) };
+  } catch { return null; }
+}
+async function fetchWebPlayLines(env, w) {
+  if (!w || !isMaccmsWebItem(w) || isAdultWebMeta(w)) return null;
+  const fetchedAt = w.play_fetched_at ? Date.parse(String(w.play_fetched_at).replace(" ", "T") + "Z") : 0;
+  const ttl = w.play_url ? 7 * 86400e3 : 86400e3;
+  if (fetchedAt && Date.now() - fetchedAt < ttl) {
+    return w.play_url ? { from: w.play_from, url: w.play_url } : null;
+  }
+  try {
+    const src = await env.DB.prepare("SELECT id,name,base_url,enabled FROM web_sources WHERE id=?").bind(w.source_id).first();
+    if (!src || !src.enabled) return w.play_url ? { from: w.play_from, url: w.play_url } : null;
+    const baseHost = new URL(src.base_url).hostname;
+    const detailHost = new URL(w.canonical_url).hostname;
+    if (detailHost !== baseHost && !detailHost.endsWith("." + baseHost)) return null;
+    const page = await fetchPublicHtml(w.canonical_url, env);
+    if (isAdultWebMeta(parseWebMetadata(page.html, page.finalUrl))) return null;
+    // 详情页集数：/vod/play/id/<id>/sid/<组>/nid/<集>，同 sid+nid 去重（「立即播放」与第1集重复）
+    const groups = new Map();
+    for (const m of page.html.matchAll(/href=["']([^"']*\/vod\/play\/id\/\d+\/sid\/(\d+)\/nid\/(\d+)(?:\.html)?[^"']*)["'][^>]*>([\s\S]{0,120}?)<\/a>/gi)) {
+      const sid = m[2], nid = Number(m[3]);
+      const name = stripTags(m[4]).replace(/[$#]/g, "").slice(0, 40);
+      if (!groups.has(sid)) groups.set(sid, new Map());
+      const eps = groups.get(sid);
+      if (!eps.has(nid) || (name && !/立即播放|播放/.test(name))) eps.set(nid, { nid, name: name && !/立即播放/.test(name) ? name : "第" + nid + "集", href: decodeHtml(m[1]) });
+    }
+    const fromOut = [], urlOut = [];
+    const sids = [...groups.keys()].sort((a, b) => Number(a) - Number(b)).slice(0, 3);
+    for (const sid of sids) {
+      const eps = [...groups.get(sid).values()].sort((a, b) => a.nid - b.nid).slice(0, 80);
+      const got = new Map();
+      // 奇数集播放页的 url_next 就是下一集，抓一半页面；4 路并行、批间稍停，放慢不打站
+      const todo = eps.filter((e, i) => i % 2 === 0);
+      for (let i = 0; i < todo.length; i += 4) {
+        const batch = todo.slice(i, i + 4);
+        const settled = await Promise.allSettled(batch.map(async (e) => {
+          const playUrl = new URL(e.href, page.finalUrl).toString();
+          if (new URL(playUrl).hostname !== detailHost) return;
+          const pp = await fetchPublicHtml(playUrl, env);
+          const pa = parsePlayerAaaa(pp.html);
+          if (!pa) return;
+          if (/^https?:\/\//i.test(pa.url)) got.set(e.nid, pa.url);
+          const next = eps.find((x) => x.nid === e.nid + 1);
+          if (next && /^https?:\/\//i.test(pa.url_next)) got.set(next.nid, pa.url_next);
+        }));
+        void settled;
+        if (i + 4 < todo.length) await sleep(150);
+      }
+      const line = eps.filter((e) => got.has(e.nid)).map((e) => e.name + "$" + got.get(e.nid));
+      if (line.length) {
+        fromOut.push(sids.length > 1 ? src.name + sid : src.name);
+        urlOut.push(line.join("#"));
+      }
+    }
+    const playFrom = fromOut.join("$$$"), playUrl = urlOut.join("$$$");
+    try {
+      await env.DB.prepare("UPDATE web_items SET play_from=?, play_url=?, play_fetched_at=datetime('now') WHERE id=?")
+        .bind(playFrom, playUrl.slice(0, 60000), w.id).run();
+    } catch {}
+    w.play_from = playFrom; w.play_url = playUrl;
+    return playUrl ? { from: playFrom, url: playUrl } : null;
+  } catch {
+    return w.play_url ? { from: w.play_from, url: w.play_url } : null;
+  }
+}
+// 把网页源线路合并进详情（已有线路在前，网页线追加；同名线不重复，总数封顶 6）
+async function appendWebPlayLines(env, vod, candidates) {
+  try {
+    const seen = new Set(str(vod.vod_play_from).split("$$$").map((x) => x.trim()).filter(Boolean));
+    const froms = [...seen], urls = vod.vod_play_url ? str(vod.vod_play_url).split("$$$") : [];
+    let added = 0;
+    for (const w of (candidates || []).filter(isMaccmsWebItem).slice(0, 2)) {
+      const lines = await fetchWebPlayLines(env, w);
+      if (!lines) continue;
+      const lf = lines.from.split("$$$"), lu = lines.url.split("$$$");
+      lu.forEach((u, i) => {
+        const from = (lf[i] || "网页线").trim();
+        if (!u.trim() || seen.has(from) || froms.length >= 6) return;
+        seen.add(from); froms.push(from); urls.push(u); added++;
+      });
+    }
+    if (added) {
+      vod.vod_play_from = froms.join("$$$");
+      vod.vod_play_url = urls.join("$$$");
+      vod.vod_remarks = str(vod.vod_remarks).replace(/\s*·?\s*暂无(播放源|可用线路)/g, "").trim();
+    }
+  } catch {}
+  return vod;
+}
+
 async function saveWebItem(env, sourceId, url, meta) {
   await env.DB.prepare(`INSERT INTO web_items (source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,raw_json,collected_at,updated_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now')) ON CONFLICT(source_id,canonical_url) DO UPDATE SET title=excluded.title,description=excluded.description,image_url=excluded.image_url,site_name=excluded.site_name,media_type=excluded.media_type,year=excluded.year,director=excluded.director,actors=excluded.actors,duration=excluded.duration,rating=excluded.rating,raw_json=excluded.raw_json,matched_source_id=NULL,matched_vod_id='',matched_at=NULL,collected_at=datetime('now'),updated_at=datetime('now') WHERE web_items.title IS NOT excluded.title OR web_items.description IS NOT excluded.description OR web_items.image_url IS NOT excluded.image_url OR web_items.year IS NOT excluded.year OR web_items.director IS NOT excluded.director OR web_items.actors IS NOT excluded.actors OR web_items.rating IS NOT excluded.rating`)

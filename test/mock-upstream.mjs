@@ -128,6 +128,25 @@ const server = http.createServer((req, res) => {
     return sendJson(res, { code: 0, msg: "nonstandard shape", data: [{ foo: "bar" }] });
   }
 
+  // MacCMS 类网页源（小宝式）：详情 sid/nid 集数 + 播放页 player_aaaa
+  if (/^\/index\.php\/vod\/detail\/id\/9001\.html$/.test(path)) {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    return res.end(`<!doctype html><html><head><title>小宝测试剧 - 假小宝</title><meta property="og:title" content="小宝测试剧"><meta property="og:description" content="小宝式网页剧简介"><meta property="og:image" content="https://example.com/xb-800x1200.jpg"></head><body>
+      <a href="/index.php/vod/play/id/9001/sid/1/nid/1.html">立即播放</a>
+      <a href="/index.php/vod/play/id/9001/sid/1/nid/1.html">第01集</a>
+      <a href="/index.php/vod/play/id/9001/sid/1/nid/2.html">第02集</a>
+      <a href="/index.php/vod/play/id/9001/sid/1/nid/3.html">第03集</a>
+      <a href="/index.php/vod/play/id/9001/sid/2/nid/1.html">HD中字</a>
+    </body></html>`);
+  }
+  const playM = path.match(/^\/index\.php\/vod\/play\/id\/9001\/sid\/(\d+)\/nid\/(\d+)\.html$/);
+  if (playM) {
+    const sid = playM[1], nid = Number(playM[2]);
+    const pa = { flag: "play", encrypt: 0, url: `http://127.0.0.1:8788/xb${sid}-${nid}.m3u8`, url_next: nid < 3 ? `http://127.0.0.1:8788/xb${sid}-${nid + 1}.m3u8` : "", from: "rym3u8", id: "9001", sid: Number(sid), nid };
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    return res.end(`<!doctype html><html><head><title>播放</title></head><body><script>var player_aaaa=${JSON.stringify(pa)}</script></body></html>`);
+  }
+
   if (path.startsWith("/web/") || /^\/(?:tv|movie|person)\/\d+/.test(path)) {
     const html = (title, desc, img = "/poster.jpg", rating = "") => `<!doctype html><html><head><title>${title}</title><meta property="og:title" content="${title}"><meta property="og:description" content="${desc}"><meta property="og:image" content="${img}"><script type="application/ld+json">{"@type":"Movie","name":"${title}","datePublished":"2026-01-01","director":{"name":"测试导演"},"actor":[{"name":"测试演员"}]${rating ? `,"aggregateRating":{"ratingValue":"${rating}"}` : ""}}</script></head><body>${title}</body></html>`;
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });

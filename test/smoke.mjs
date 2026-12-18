@@ -220,16 +220,16 @@ const webSid = webSrc.data.source && webSrc.data.source.id;
 check("web source created", webSrc.status === 201 && !!webSid, JSON.stringify(webSrc.data).slice(0, 160));
 const webAdultKw = await req("POST", "/api/admin/web-search", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, keyword: "成人" }) });
 check("web adult keyword -> 400", webAdultKw.status === 400, "got " + webAdultKw.status);
-await req("POST", "/api/admin/web-import", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, urls: ["http://127.0.0.1:8788/web/detail.html", "http://127.0.0.1:8788/web/adult.html", "http://127.0.0.1:8788/web/match.html", "http://127.0.0.1:8788/web/unmatched.html", "http://127.0.0.1:8788/web/nosource.html"] }) });
+await req("POST", "/api/admin/web-import", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, urls: ["http://127.0.0.1:8788/web/detail.html", "http://127.0.0.1:8788/web/adult.html", "http://127.0.0.1:8788/web/match.html", "http://127.0.0.1:8788/web/unmatched.html", "http://127.0.0.1:8788/web/nosource.html", "http://127.0.0.1:8788/index.php/vod/detail/id/9001.html"] }) });
 let webItems = [];
-for (let i = 0; i < 30 && webItems.length < 4; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
-check("web import collected 4, adult page filtered", webItems.length === 4 && webItems.some((x) => x.title === "网页测试片"), JSON.stringify(webItems.map((x) => x.title)));
+for (let i = 0; i < 30 && webItems.length < 5; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
+check("web import collected 5, adult page filtered", webItems.length === 5 && webItems.some((x) => x.title === "网页测试片"), JSON.stringify(webItems.map((x) => x.title)));
 await req("POST", "/api/admin/web-search", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, keyword: "测试" }) });
-for (let i = 0; i < 30 && webItems.length < 7; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
+for (let i = 0; i < 30 && webItems.length < 8; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
 // 多等一会再复查：person/season 若被误认也已采完，计数断言才作准（不是采到一半的 7）
 await new Promise((r) => setTimeout(r, 2000));
 webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || [];
-check("web search collected detail2 + TMDB tv/movie only (7)", webItems.length === 7 && webItems.some((x) => (x.canonical_url || "").includes("/web/detail2.html")), JSON.stringify(webItems.map((x) => x.canonical_url)));
+check("web search collected detail2 + TMDB tv/movie only (8)", webItems.length === 8 && webItems.some((x) => (x.canonical_url || "").includes("/web/detail2.html")), JSON.stringify(webItems.map((x) => x.canonical_url)));
 check("web search TMDB tv/movie titles collected",
   webItems.some((x) => x.title === "TMDB测试剧" && (x.canonical_url || "").includes("/tv/225008"))
   && webItems.some((x) => x.title === "TMDB测试电影" && (x.canonical_url || "").includes("/movie/12345-test-movie")),
@@ -265,6 +265,14 @@ check("home list only playable (unmatched web card excluded, matched enriched de
 const detailWeb = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent("web:" + webOnly.id)));
 const dw0 = (detailWeb.data.list || [])[0] || {};
 check("web detail resolves play_url via upstream search", detailWeb.data.code === 1 && !!dw0.vod_play_url && (dw0.vod_pic || "").includes("web-only-800x1200"), JSON.stringify(detailWeb.data).slice(0, 300));
+const xbItem = webItems.find((x) => x.title === "小宝测试剧") || {};
+const detailXb = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent("web:" + xbItem.id)));
+const xb0 = (detailXb.data.list || [])[0] || {};
+check("maccms web detail has web play lines (2 groups, eps via url_next)",
+  detailXb.data.code === 1 && (xb0.vod_play_from || "").includes("假网页源") && (xb0.vod_play_url || "").includes("第03集") && (xb0.vod_play_url || "").includes("/m3u8/play.m3u8"),
+  JSON.stringify(xb0).slice(0, 400));
+const detailXb2 = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent("web:" + xbItem.id)));
+check("maccms web play lines cached second detail", ((detailXb2.data.list || [])[0] || {}).vod_play_url === xb0.vod_play_url, "");
 const detailWeb2 = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent("web:" + webOnly.id)));
 check("web detail again (match remembered) has play_url", !!(((detailWeb2.data.list || [])[0] || {}).vod_play_url), JSON.stringify(detailWeb2.data).slice(0, 200));
 const detailNoSrc = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent("web:" + webNoSrc.id)));
