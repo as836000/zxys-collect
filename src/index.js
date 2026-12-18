@@ -344,6 +344,12 @@ function coreTitle(title) {
     .replace(/\s+/g, " ").trim();
   return t || str(title).trim();
 }
+// D1 省读：匹配改 title 索引点查（IN 变体），禁 LIKE '%..%' 全表扫（2026-12-19 cf3 读额度 75% 警告）
+function titleVariants(title) {
+  const t = str(title).trim();
+  const noSuffix = t.split(/\s+-\s+/)[0].trim();
+  return [...new Set([t, noSuffix, coreTitle(t), coreTitle(noSuffix)].filter((x) => x && x.length >= 2))];
+}
 function imageScore(u) {
   const s = str(u);
   if (!s) return -1;
@@ -458,11 +464,11 @@ async function queryWebCandidates(env, wd, limit) {
       if (ADULT_BLOCK_RE.test(wd)) return [];
       const like = "%" + wd + "%";
       res = await env.DB.prepare(
-        "SELECT " + WEB_COLS + " FROM web_items WHERE (" + WEB_ADULT_SQL + ") AND (title LIKE ? OR description LIKE ? OR actors LIKE ? OR director LIKE ?) ORDER BY updated_at DESC, id DESC LIMIT ?"
+        "SELECT " + WEB_COLS + " FROM web_items WHERE (title LIKE ? OR description LIKE ? OR actors LIKE ? OR director LIKE ?) ORDER BY updated_at DESC, id DESC LIMIT ?"
       ).bind(like, like, like, like, limit).all();
     } else {
       res = await env.DB.prepare(
-        "SELECT " + WEB_COLS + " FROM web_items WHERE (" + WEB_ADULT_SQL + ") ORDER BY updated_at DESC, id DESC LIMIT ?"
+        "SELECT " + WEB_COLS + " FROM web_items ORDER BY updated_at DESC, id DESC LIMIT ?"
       ).bind(limit).all();
     }
     return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w));
@@ -489,17 +495,13 @@ async function findMatchedItem(env, w, cache) {
       if (found && (isAdultItem(found) || !titlesMatch(found.title, w.title) || playRank(found) >= 2)) found = null;
     }
     if (!found) {
-      const core = coreTitle(w.title).replace(/\s+/g, "");
-      const seen = new Set();
+      const variants = titleVariants(w.title);
       const candidates = [];
-      for (const len of [8, 4]) {
-        const frag = core.slice(0, len);
-        if (frag.length < 2) continue;
+      if (variants.length) {
         const res = await env.DB.prepare(
-          "SELECT " + ITEM_DETAIL_COLS + " FROM items WHERE title LIKE ? ORDER BY updated_at DESC, id DESC LIMIT 50"
-        ).bind("%" + frag + "%").all();
-        for (const r of res.results || []) if (!seen.has(r.id)) { seen.add(r.id); candidates.push(r); }
-        if (candidates.some((r) => titlesMatch(r.title, w.title) && yearsCompatible(r.year, w.year))) break;
+          "SELECT " + ITEM_DETAIL_COLS + " FROM items WHERE title IN (" + variants.map(() => "?").join(",") + ") ORDER BY updated_at DESC, id DESC LIMIT 50"
+        ).bind(...variants).all();
+        candidates.push(...(res.results || []));
       }
       const hits = candidates.filter((r) => !isAdultItem(r) && titlesMatch(r.title, w.title) && yearsCompatible(r.year, w.year));
       sortPlayableFirst(hits);
@@ -529,12 +531,11 @@ async function batchMatchWebItems(env, cands) {
   }
   const rest = list.filter((w) => !out.has(w.id));
   if (rest.length) {
-    const frags = [...new Set(rest.map((w) => coreTitle(w.title).replace(/\s+/g, "").slice(0, 8)).filter((f) => f.length >= 2))];
+    const frags = [...new Set(rest.flatMap((w) => titleVariants(w.title)))];
     if (frags.length) {
-      const cond = frags.map(() => "title LIKE ?").join(" OR ");
       const res = await env.DB.prepare(
-        "SELECT " + ITEM_LIST_COLS + " FROM items WHERE (" + cond + ") ORDER BY updated_at DESC, id DESC LIMIT 200"
-      ).bind(...frags.map((f) => "%" + f + "%")).all();
+        "SELECT " + ITEM_LIST_COLS + " FROM items WHERE title IN (" + frags.map(() => "?").join(",") + ") ORDER BY updated_at DESC, id DESC LIMIT 200"
+      ).bind(...frags).all();
       const rows = (res.results || []).filter((r) => !isAdultItem(r));
       const toPersist = [];
       for (const w of rest) {
@@ -555,13 +556,12 @@ async function batchMatchWebItems(env, cands) {
 }
 // 只给本页条目找可补全的网页资料：一条 OR LIKE 窄列查询，不拉 300 条全表
 async function queryWebForRows(env, rows) {
-  const frags = [...new Set((rows || []).map((r) => coreTitle(r.title).replace(/\s+/g, "").slice(0, 8)).filter((f) => f.length >= 2))];
+  const frags = [...new Set((rows || []).flatMap((r) => titleVariants(r.title)))];
   if (!frags.length) return [];
   try {
-    const cond = frags.map(() => "title LIKE ?").join(" OR ");
     const res = await env.DB.prepare(
-      "SELECT " + WEB_COLS + " FROM web_items WHERE (" + WEB_ADULT_SQL + ") AND (" + cond + ") ORDER BY updated_at DESC, id DESC LIMIT 100"
-    ).bind(...frags.map((f) => "%" + f + "%")).all();
+      "SELECT " + WEB_COLS + " FROM web_items WHERE title IN (" + frags.map(() => "?").join(",") + ") ORDER BY updated_at DESC, id DESC LIMIT 100"
+    ).bind(...frags).all();
     return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w));
   } catch { return []; }
 }
@@ -572,7 +572,7 @@ function enrichRowWithWeb(row, webCandidates) {
   return mergeWebIntoRow(row, hits[0]);
 }
 function buildWhere(sp, excludeIds, playableOnly) {
-  const conds = ["type_name NOT LIKE '%成人%' AND type_name NOT LIKE '%伦理%' AND type_name NOT LIKE '%三级%' AND type_name NOT LIKE '%色情%' AND type_name NOT LIKE '%情色%' AND title NOT LIKE '%成人%' AND title NOT LIKE '%伦理%' AND title NOT LIKE '%三级%' AND title NOT LIKE '%色情%' AND title NOT LIKE '%情色%'"], binds = [];
+  const conds = [], binds = []; // 成人硬排除在入库侧，输出侧 JS 过滤；SQL 里 10 条 NOT LIKE 会逼全表扫、烧 D1 读额度
   const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   if (wd) {
     conds.push("(title LIKE ? OR sub_title LIKE ? OR actor LIKE ? OR director LIKE ?)");
@@ -611,14 +611,16 @@ async function queryList(env, sp, opts = {}) {
   const wdQ = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   const rowsRes = await env.DB.prepare(
     "SELECT " + ITEM_LIST_COLS + " FROM items" + where +
-    " ORDER BY " + (wdQ ? "(title = ?) DESC, (title LIKE ?) DESC, " : "") + RANK_ORDER_SQL + ", updated_at DESC, id DESC LIMIT ? OFFSET ?"
+    " ORDER BY " + (wdQ ? "(title = ?) DESC, (title LIKE ?) DESC, " + RANK_ORDER_SQL + ", " : (opts.playableOnly ? "" : RANK_ORDER_SQL + ", ")) + "updated_at DESC, id DESC LIMIT ? OFFSET ?"
   ).bind(...binds, ...(wdQ ? [wdQ, wdQ + "%"] : []), qLimit, qOffset).all();
-  const rows = rowsRes.results || [];
+  const rows = (rowsRes.results || []).filter((r) => !isAdultItem(r));
   let total;
   const countKey = where + "|" + binds.join(",");
   const cachedCount = countCache.get(countKey);
   try {
-    if (cachedCount && Date.now() - cachedCount.at < 300000) {
+    if (qOffset === 0 && rows.length < qLimit) {
+      total = rows.length; // 第一页没装满，不用 COUNT 全表扫
+    } else if (cachedCount && Date.now() - cachedCount.at < 1800000) {
       total = cachedCount.total;
     } else {
       const totalRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items" + where).bind(...binds).first();
@@ -641,7 +643,7 @@ async function queryMergedList(env, sp) {
   // D1 省读：同一列表 45 秒内直接回 isolate 缓存（App 首页反复打开不重复扫库）
   const cacheKey = [...sp.entries()].filter(([k]) => k !== "tk" && k !== "token").sort().map(([k, v]) => k + "=" + v).join("&");
   const hitCache = mergedListCache.get(cacheKey);
-  if (hitCache && Date.now() - hitCache.at < 300000) return hitCache.value;
+  if (hitCache && Date.now() - hitCache.at < 900000) return hitCache.value;
   const value = await queryMergedListFresh(env, sp);
   if (mergedListCache.size > 60) mergedListCache.clear();
   mergedListCache.set(cacheKey, { at: Date.now(), value });
@@ -706,7 +708,7 @@ async function queryMergedListFresh(env, sp) {
 let classesCache = { at: 0, cls: null };
 async function queryClasses(env) {
   requireDb(env);
-  if (classesCache.cls && Date.now() - classesCache.at < 900000) return classesCache.cls;
+  if (classesCache.cls && Date.now() - classesCache.at < 3600000) return classesCache.cls;
   const res = await env.DB.prepare(
     "SELECT category, COUNT(*) AS c FROM items WHERE category <> '' AND play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND NOT " + UNUSABLE_SQL + " GROUP BY category"
   ).all();
@@ -1200,7 +1202,7 @@ async function searchUpstream(env, wd) {
   if (!wd || ADULT_BLOCK_RE.test(wd)) return;
   // 同词 5 分钟内不重复问上游/重复入库（省 D1 写与上游请求）
   const lastAt = upstreamSearchCache.get(wd) || 0;
-  if (Date.now() - lastAt < 300000) return;
+  if (Date.now() - lastAt < 1800000) return;
   upstreamSearchCache.set(wd, Date.now());
   if (upstreamSearchCache.size > 100) upstreamSearchCache.clear();
   let sources = [];
@@ -1418,7 +1420,7 @@ async function syncCronBatch(env) {
   const results = [];
   for (let i = 0; i < batch.length; i++) {
     if (i > 0) await sleep(350);
-    results.push(await syncSource(env, batch[i], 2));
+    results.push(await syncSource(env, batch[i], 1)); // D1 省读/写：每轮每源 1 页
   }
   return results;
 }
@@ -1493,11 +1495,11 @@ async function runPlayChecks(env, limit) {
   const suspectCap = Math.min(10, cap);
   const cols = "id,play_url,check_status,check_fails";
   const suspect = await env.DB.prepare(
-    "SELECT " + cols + " FROM items WHERE play_url<>'' AND (check_fails>0 OR check_status='dead') ORDER BY COALESCE(checked_at,'1970-01-01') ASC LIMIT ?"
+    "SELECT " + cols + " FROM items WHERE check_fails>0 ORDER BY checked_at ASC LIMIT ?"
   ).bind(suspectCap).all();
   const seen = new Set((suspect.results || []).map((r) => r.id));
   const rest = await env.DB.prepare(
-    "SELECT " + cols + " FROM items WHERE play_url<>'' ORDER BY (play_from LIKE '%lzm3u8%') DESC, COALESCE(checked_at,'1970-01-01') ASC, updated_at DESC LIMIT ?"
+    "SELECT " + cols + " FROM items WHERE play_url<>'' ORDER BY checked_at ASC LIMIT ?" // 走 checked_at 索引，禁 play_from LIKE 全表扫
   ).bind(cap).all();
   const rows = [...(suspect.results || []), ...(rest.results || []).filter((r) => !seen.has(r.id))].slice(0, cap);
   let ok = 0, dead = 0, unknown = 0, newlyDead = 0;
@@ -1790,9 +1792,13 @@ async function queueWebTask(env, ctx, sourceId, type, payload) {
 // 播放器搜索自动采网页资料（2026-12-18 Lin 追加）：带 wd 搜索时后台异步对已启用网页源
 // 按关键词各采一遍，不拖慢搜索返回；同词同源 24 小时内只采一次（查任务表去重，守 D1/CF 额度）；
 // 成人词不采。采到的资料下次搜索/详情自动合并大海报（runWebTask 成功后清列表缓存）。
+const autoCollectCache = new Map();
 async function autoCollectWebOnSearch(env, ctx, keyword) {
   const kw = str(keyword).trim().slice(0, 100);
   if (kw.length < 2 || ADULT_BLOCK_RE.test(kw)) return;
+  if (Date.now() - (autoCollectCache.get(kw) || 0) < 86400000) return; // 同词 24h 内不重复查库/排任务
+  autoCollectCache.set(kw, Date.now());
+  if (autoCollectCache.size > 200) autoCollectCache.clear();
   let sources = [];
   try {
     const res = await env.DB.prepare(
@@ -1812,8 +1818,8 @@ async function autoCollectWebOnSearch(env, ctx, keyword) {
   }
 }
 async function runWebMaintenance(env) {
-  // 日志清理：30 天前的同步/采集日志与已完成任务删掉，防 D1 存储慢慢涨
-  try { await env.DB.batch([
+  // 日志清理：每天只跑一次（DELETE 全表扫日志表，每 30 分钟跑太烧 D1 读）
+  if (Math.floor(Date.now() / (30 * 60 * 1000)) % 48 === 0) try { await env.DB.batch([
     env.DB.prepare("DELETE FROM sync_logs WHERE started_at < datetime('now','-30 days')"),
     env.DB.prepare("DELETE FROM collection_logs WHERE created_at < datetime('now','-30 days')"),
     env.DB.prepare("DELETE FROM collection_tasks WHERE status IN ('success','failed') AND created_at < datetime('now','-30 days')"),
@@ -2771,8 +2777,8 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v2?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
-    const cmsCacheable = !url.searchParams.get("wd");
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v3?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheable = !url.searchParams.get("wd"); // 搜索不走 Cache API（死线排序不能滞后），靠 isolate 合并缓存 15 分钟
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
       if (hit) return hit;
@@ -2781,7 +2787,7 @@ async function handleRequest(req, env, ctx) {
       const res = await handleCms(env, url, ctx);
       if (res.status === 200) {
         const ac = (url.searchParams.get("ac") || "").toLowerCase();
-        const ttl = ac === "detail" ? 600 : 300;
+        const ttl = 1800; // 列表/详情 Cache API 30 分钟
         const body = await res.text();
         let cacheable = false;
         try { cacheable = cmsCacheable && JSON.parse(body).code === 1; } catch {}
@@ -2810,7 +2816,7 @@ export default {
         requireDb(env);
         await syncCronBatch(env);
         await runWebMaintenance(env);
-        await runPlayChecks(env, 30);
+        await runPlayChecks(env, 20);
       } catch (e) {
         console.error("zxys-collect scheduled sync failed", e && e.message ? e.message : e);
       }
