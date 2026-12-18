@@ -47,6 +47,7 @@ const EXTRA = [
   makeItem(201, { vod_name: "上游独有剧", vod_sub: "同步采不到" }),
   makeItem(203, { vod_name: "详情兜底剧", vod_sub: "本地没有" }),
   makeItem(204, { vod_name: "上游独有剧成人版", type_id: 9, type_name: "成人" }),
+  makeItem(205, { vod_name: "网页独有剧", vod_sub: "网页先采到" }),
 ];
 
 function sendJson(res, obj) {
@@ -104,9 +105,12 @@ const server = http.createServer((req, res) => {
   }
 
   if (path.startsWith("/web/")) {
-    const html = (title, desc) => `<!doctype html><html><head><title>${title}</title><meta property="og:title" content="${title}"><meta property="og:description" content="${desc}"><meta property="og:image" content="/poster.jpg"><script type="application/ld+json">{"@type":"Movie","name":"${title}","datePublished":"2026-01-01","director":{"name":"测试导演"},"actor":[{"name":"测试演员"}]}</script></head><body>${title}</body></html>`;
+    const html = (title, desc, img = "/poster.jpg", rating = "") => `<!doctype html><html><head><title>${title}</title><meta property="og:title" content="${title}"><meta property="og:description" content="${desc}"><meta property="og:image" content="${img}"><script type="application/ld+json">{"@type":"Movie","name":"${title}","datePublished":"2026-01-01","director":{"name":"测试导演"},"actor":[{"name":"测试演员"}]${rating ? `,"aggregateRating":{"ratingValue":"${rating}"}` : ""}}</script></head><body>${title}</body></html>`;
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     if (path.includes("adult")) return res.end(html("成人测试页", "应被硬排除"));
+    if (path.includes("/match.html")) return res.end(html("测试片目101", "网页补全的简介，比上游长很多很多，用来验证合并补全简介和大海报。", "https://example.com/big-poster-1200x1800.jpg", "8.8"));
+    if (path.includes("/unmatched.html")) return res.end(html("网页独有剧", "带独有关键词的网页简介，本地还没采到这部剧。", "https://example.com/web-only-800x1200.jpg", "7.9"));
+    if (path.includes("/nosource.html")) return res.end(html("找不到的剧XYZ", "上游也没有这部剧，详情应返回暂无播放源不崩。"));
     if (path.includes("search")) return res.end(`<!doctype html><html><head><title>搜索</title></head><body><a href="/web/detail2.html">详情二</a></body></html>`);
     return res.end(html("网页测试片", "虚构网页简介"));
   }

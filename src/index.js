@@ -208,7 +208,164 @@ function toVod(row, detail) {
   }
   return out;
 }
-function buildWhere(sp) {
+// ---------- 网页资料合并进 App 输出 ----------
+// 匹配：规范化片名（去空格/标点）相等 + 季数兼容（一方没写季数可配，第一季≠第二季）+ 年份兼容（都有则须相等）。
+// 匹配上：网页资料补全/升级海报、简介、演员导演、评分，不冲播放地址；未匹配：以 web:<id> 进搜索/首页，详情现搜补播放。
+function extractYear(v) {
+  const m = str(v).match(/(19|20)\d{2}/);
+  return m ? m[0] : "";
+}
+function titleParts(title) {
+  let t = str(title).normalize("NFKC").trim();
+  let season = 0;
+  const cn = { "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10 };
+  const sm = t.match(/第\s*([0-9]+|[一二三四五六七八九十]+)\s*[季部]/) || t.match(/season\s*(\d+)/i);
+  if (sm) season = /^[0-9]+$/.test(sm[1]) ? parseInt(sm[1], 10) : (cn[sm[1]] || 0);
+  t = t.replace(/第\s*([0-9]+|[一二三四五六七八九十]+)\s*[季部]/g, " ").replace(/season\s*\d+/gi, " ");
+  t = t.replace(/[（(]\s*(?:19|20)\d{2}\s*[）)]/g, " ");
+  let base = t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  base = base.replace(/(全集|完整版|完结版|高清版|未删减版)$/, "");
+  return { base, season };
+}
+function titlesMatch(a, b) {
+  const pa = titleParts(a), pb = titleParts(b);
+  return !!pa.base && pa.base === pb.base && (!pa.season || !pb.season || pa.season === pb.season);
+}
+function yearsCompatible(a, b) {
+  const ya = extractYear(a), yb = extractYear(b);
+  return !ya || !yb || ya === yb;
+}
+function coreTitle(title) {
+  const t = str(title).normalize("NFKC")
+    .replace(/第\s*([0-9]+|[一二三四五六七八九十]+)\s*[季部]/g, " ")
+    .replace(/season\s*\d+/gi, " ")
+    .replace(/[（(]\s*(?:19|20)\d{2}\s*[）)]/g, " ")
+    .replace(/\s+/g, " ").trim();
+  return t || str(title).trim();
+}
+function imageScore(u) {
+  const s = str(u);
+  if (!s) return -1;
+  let score = 0;
+  const dim = s.match(/(\d{2,4})[x×](\d{2,4})/i);
+  if (dim) score += Math.max(parseInt(dim[1], 10), parseInt(dim[2], 10));
+  const wp = s.match(/[?&](?:w|width)=(\d{2,4})/i);
+  if (wp) score += parseInt(wp[1], 10);
+  if (/original|large|big/i.test(s)) score += 600;
+  if (/270|small|thumb|mini/i.test(s)) score -= 200;
+  return score;
+}
+function mergeWebIntoRow(row, w) {
+  const out = { ...row };
+  if (w.image_url && imageScore(w.image_url) >= imageScore(out.pic)) out.pic = w.image_url;
+  if (w.description && str(w.description).length > str(out.content).length) out.content = w.description;
+  if (w.actors && str(w.actors).length > str(out.actor).length) out.actor = w.actors;
+  if (w.director && str(w.director).length > str(out.director).length) out.director = w.director;
+  if (!out.year && extractYear(w.year)) out.year = extractYear(w.year);
+  const rating = str(w.rating).trim();
+  if (rating && !str(out.remarks).includes("评分")) {
+    out.remarks = out.remarks ? out.remarks + " · 评分" + rating : "评分" + rating;
+  }
+  return out;
+}
+function toWebVod(w, detail) {
+  const rating = str(w.rating).trim();
+  const out = {
+    vod_id: "web:" + w.id,
+    vod_name: w.title || "",
+    vod_sub: "",
+    type_id: w.media_type || "web",
+    type_name: w.media_type || "网页资料",
+    vod_pic: w.image_url || "",
+    vod_remarks: rating ? "评分" + rating : "",
+    vod_year: extractYear(w.year),
+    vod_area: "",
+    vod_lang: "",
+    vod_time: w.collected_at || w.updated_at || "",
+  };
+  if (detail) {
+    out.vod_actor = w.actors || "";
+    out.vod_director = w.director || "";
+    out.vod_content = w.description || "";
+    out.vod_play_from = "";
+    out.vod_play_url = "";
+    out.vod_down_from = "";
+    out.vod_down_url = "";
+    out.vod_remarks = (out.vod_remarks ? out.vod_remarks + " · " : "") + "暂无播放源";
+  }
+  return out;
+}
+const WEB_ADULT_SQL = "title NOT LIKE '%成人%' AND title NOT LIKE '%伦理%' AND title NOT LIKE '%三级%' AND title NOT LIKE '%色情%' AND title NOT LIKE '%情色%' AND description NOT LIKE '%成人%' AND description NOT LIKE '%伦理%' AND description NOT LIKE '%三级%' AND description NOT LIKE '%色情%' AND description NOT LIKE '%情色%' AND site_name NOT LIKE '%成人%' AND site_name NOT LIKE '%伦理%' AND site_name NOT LIKE '%三级%' AND site_name NOT LIKE '%色情%' AND site_name NOT LIKE '%情色%'";
+async function queryWebCandidates(env, wd, limit) {
+  try {
+    let res;
+    if (wd) {
+      if (ADULT_BLOCK_RE.test(wd)) return [];
+      const like = "%" + wd + "%";
+      res = await env.DB.prepare(
+        "SELECT * FROM web_items WHERE (" + WEB_ADULT_SQL + ") AND (title LIKE ? OR description LIKE ? OR actors LIKE ? OR director LIKE ?) ORDER BY updated_at DESC, id DESC LIMIT ?"
+      ).bind(like, like, like, like, limit).all();
+    } else {
+      res = await env.DB.prepare(
+        "SELECT * FROM web_items WHERE (" + WEB_ADULT_SQL + ") ORDER BY updated_at DESC, id DESC LIMIT ?"
+      ).bind(limit).all();
+    }
+    return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w));
+  } catch { return []; }
+}
+async function persistWebMatch(env, w, item) {
+  if (!w || !item) return;
+  if (Number(w.matched_source_id) === Number(item.source_id) && str(w.matched_vod_id) === str(item.source_vod_id)) return;
+  try {
+    await env.DB.prepare("UPDATE web_items SET matched_source_id=?, matched_vod_id=?, matched_at=datetime('now') WHERE id=?")
+      .bind(item.source_id, str(item.source_vod_id), w.id).run();
+    w.matched_source_id = item.source_id;
+    w.matched_vod_id = str(item.source_vod_id);
+  } catch {}
+}
+// 给一条网页资料找可播的 MacCMS 条目：先认已记下的匹配，再按片名核心词查 items 并在 JS 里严格比对
+async function findMatchedItem(env, w, cache) {
+  if (cache && cache.has(w.id)) return cache.get(w.id);
+  let found = null;
+  try {
+    if (w.matched_source_id && w.matched_vod_id) {
+      found = await env.DB.prepare("SELECT * FROM items WHERE source_id=? AND source_vod_id=?")
+        .bind(w.matched_source_id, w.matched_vod_id).first();
+      if (found && (isAdultItem(found) || !titlesMatch(found.title, w.title))) found = null;
+    }
+    if (!found) {
+      const core = coreTitle(w.title).replace(/\s+/g, "");
+      const seen = new Set();
+      const candidates = [];
+      for (const len of [8, 4]) {
+        const frag = core.slice(0, len);
+        if (frag.length < 2) continue;
+        const res = await env.DB.prepare(
+          "SELECT * FROM items WHERE title LIKE ? ORDER BY updated_at DESC, id DESC LIMIT 50"
+        ).bind("%" + frag + "%").all();
+        for (const r of res.results || []) if (!seen.has(r.id)) { seen.add(r.id); candidates.push(r); }
+        if (candidates.some((r) => titlesMatch(r.title, w.title) && yearsCompatible(r.year, w.year))) break;
+      }
+      if (!candidates.some((r) => titlesMatch(r.title, w.title))) {
+        const res = await env.DB.prepare("SELECT * FROM items ORDER BY updated_at DESC, id DESC LIMIT 300").all();
+        for (const r of res.results || []) if (!seen.has(r.id)) { seen.add(r.id); candidates.push(r); }
+      }
+      const hits = candidates.filter((r) => !isAdultItem(r) && titlesMatch(r.title, w.title) && yearsCompatible(r.year, w.year));
+      hits.sort((a, b) => (b.play_url ? 1 : 0) - (a.play_url ? 1 : 0));
+      found = hits[0] || null;
+    }
+  } catch { found = null; }
+  if (found) await persistWebMatch(env, w, found);
+  if (cache) cache.set(w.id, found);
+  return found;
+}
+function enrichRowWithWeb(row, webCandidates) {
+  const hits = (webCandidates || []).filter((w) => titlesMatch(row.title, w.title) && yearsCompatible(row.year, w.year));
+  if (!hits.length) return row;
+  hits.sort((a, b) => imageScore(b.image_url) - imageScore(a.image_url));
+  return mergeWebIntoRow(row, hits[0]);
+}
+function buildWhere(sp, excludeIds) {
   const conds = ["type_name NOT LIKE '%成人%' AND type_name NOT LIKE '%伦理%' AND type_name NOT LIKE '%三级%' AND type_name NOT LIKE '%色情%' AND type_name NOT LIKE '%情色%' AND title NOT LIKE '%成人%' AND title NOT LIKE '%伦理%' AND title NOT LIKE '%三级%' AND title NOT LIKE '%色情%' AND title NOT LIKE '%情色%'"], binds = [];
   const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   if (wd) {
@@ -226,20 +383,73 @@ function buildWhere(sp) {
   if (lang) { conds.push("lang = ?"); binds.push(lang); }
   const sid = clampInt(sp.get("source_id") || sp.get("source"), 0, 0, 2147483647);
   if (sid > 0) { conds.push("source_id = ?"); binds.push(sid); }
+  if (excludeIds && excludeIds.length) {
+    conds.push("id NOT IN (" + excludeIds.map(() => "?").join(",") + ")");
+    binds.push(...excludeIds);
+  }
   return { where: conds.length ? " WHERE " + conds.join(" AND ") : "", binds };
 }
-async function queryList(env, sp) {
+async function queryList(env, sp, opts = {}) {
   requireDb(env);
   const limit = clampInt(sp.get("limit"), 20, 1, 50);
   const page = clampInt(sp.get("pg") || sp.get("page"), 1, 1, 100000);
-  const { where, binds } = buildWhere(sp);
+  const { where, binds } = buildWhere(sp, opts.excludeIds);
   const totalRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items" + where).bind(...binds).first();
   const total = totalRow && totalRow.c ? totalRow.c : 0;
   const pagecount = limit ? Math.ceil(total / limit) : 0;
+  const qLimit = opts.limit !== undefined ? opts.limit : limit;
+  const qOffset = opts.offset !== undefined ? opts.offset : (page - 1) * limit;
   const rowsRes = await env.DB.prepare(
     "SELECT * FROM items" + where + " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
-  ).bind(...binds, limit, (page - 1) * limit).all();
+  ).bind(...binds, qLimit, qOffset).all();
   return { page, pagecount, limit, total, rows: rowsRes.results || [] };
+}
+// 合并列表：第 1 页前面带最新/命中的网页资料（匹配上的出补全后的条目卡，未匹配出 web:<id> 卡），
+// 同片去重（网页卡之间按片名去重、匹配条目从 items 列表里排除）；分页 offset 按前面占的格子顺延，不丢条目。
+// 带分类/地区/语言/源筛选时不插网页卡（网页资料没这些字段），只做海报等补全。
+async function queryMergedList(env, sp) {
+  const limit = clampInt(sp.get("limit"), 20, 1, 50);
+  const page = clampInt(sp.get("pg") || sp.get("page"), 1, 1, 100000);
+  const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
+  const hasFilter = !!((sp.get("t") || sp.get("type") || "").trim() || (sp.get("area") || "").trim() || (sp.get("lang") || "").trim() || clampInt(sp.get("source_id") || sp.get("source"), 0, 0, 2147483647) > 0);
+  const yearFilter = (sp.get("year") || "").trim();
+  if (hasFilter) {
+    const q = await queryList(env, sp);
+    const cands = await queryWebCandidates(env, wd, wd ? 50 : 300);
+    return { page, pagecount: q.pagecount, limit, total: q.total, list: q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false)) };
+  }
+  let cands = await queryWebCandidates(env, wd, wd ? 50 : 20);
+  if (yearFilter) cands = cands.filter((w) => extractYear(w.year) === yearFilter);
+  const front = [], frontItemIds = [], seenWeb = new Set(), seenItem = new Set(), cache = new Map();
+  for (const w of cands) {
+    if (front.length >= limit) break;
+    const p = titleParts(w.title);
+    const key = p.base + "|" + p.season;
+    if (!p.base || seenWeb.has(key)) continue;
+    const matched = await findMatchedItem(env, w, cache);
+    if (matched) {
+      if (seenItem.has(matched.id)) { seenWeb.add(key); continue; }
+      seenItem.add(matched.id);
+      frontItemIds.push(matched.id);
+      front.push(toVod(mergeWebIntoRow(matched, w), false));
+    } else {
+      front.push(toWebVod(w, false));
+    }
+    seenWeb.add(key);
+  }
+  const f = front.length;
+  const q = await queryList(env, sp, {
+    excludeIds: frontItemIds,
+    limit: page === 1 ? limit - f : limit,
+    offset: page === 1 ? 0 : (limit - f) + (page - 2) * limit,
+  });
+  const itemVods = q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false));
+  const total = q.total + f;
+  return {
+    page, limit, total,
+    pagecount: limit ? Math.ceil(total / limit) : 0,
+    list: page === 1 ? [...front, ...itemVods] : itemVods,
+  };
 }
 async function queryClasses(env) {
   requireDb(env);
@@ -261,9 +471,9 @@ async function handleCms(env, url) {
   const sp = url.searchParams;
   const ac = (sp.get("ac") || "videolist").toLowerCase();
   if (ac === "detail") {
-    const rows = await resolveDetail(env, sp.get("ids") || sp.get("id") || "");
-    if (!rows.length) return json({ code: 0, msg: "未找到", list: [] });
-    return json({ code: 1, msg: "", list: rows.map((r) => toVod(r, true)) });
+    const vods = await resolveDetail(env, sp.get("ids") || sp.get("id") || "");
+    if (!vods.length) return json({ code: 0, msg: "未找到", list: [] });
+    return json({ code: 1, msg: "", list: vods });
   }
   // 带 wd 搜索（第 1 页）：先并行问上游入库，再查本地——本地+上游自然合并去重，分页/total 语义不变。
   // 第 2 页起只查本地（上游结果已在第 1 页入库），避免重复打上游和排序漂移。无 wd 浏览只查本地。
@@ -274,11 +484,11 @@ async function handleCms(env, url) {
   }
   if (ac === "list") {
     const cls = await queryClasses(env);
-    const q = await queryList(env, sp);
-    return json({ code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, class: cls, list: q.rows.map((r) => toVod(r, false)) });
+    const q = await queryMergedList(env, sp);
+    return json({ code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, class: cls, list: q.list });
   }
-  const q = await queryList(env, sp);
-  return json({ code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, list: q.rows.map((r) => toVod(r, false)) });
+  const q = await queryMergedList(env, sp);
+  return json({ code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, list: q.list });
 }
 
 // ---------- 采集 SSRF/allowlist 防护：只拉管理员在后台配置过的源，访客无任何输入口 ----------
@@ -520,11 +730,47 @@ async function fetchUpstreamDetail(env, source, sourceVodId) {
   await upsertItemsMerged(env, source.id, [hit]);
   return env.DB.prepare("SELECT * FROM items WHERE source_id = ? AND source_vod_id = ?").bind(source.id, hit.source_vod_id).first();
 }
+// 网页资料详情：先认已记下的匹配；没有就现去上游按片名搜索找可播条目，找到记下匹配下次直接出；
+// 找不到返回资料本身 + 空线路 + remarks「暂无播放源」，不报错、不让 App 崩。
+async function resolveWebDetail(env, webId) {
+  let w = null;
+  try { w = await env.DB.prepare("SELECT * FROM web_items WHERE id=?").bind(webId).first(); } catch { return null; }
+  if (!w || !w.title || isAdultWebMeta(w)) return null;
+  let matched = await findMatchedItem(env, w);
+  if (!matched || !matched.play_url) {
+    try { await searchUpstream(env, coreTitle(w.title)); } catch {}
+    const again = await findMatchedItem(env, w);
+    if (again) matched = again;
+  }
+  if (matched && !matched.play_url) {
+    try {
+      const sources = await listSearchableSources(env);
+      const src = sources.find((x) => x.id === matched.source_id);
+      if (src) {
+        const hit = await fetchUpstreamDetail(env, src, matched.source_vod_id);
+        if (hit && titlesMatch(hit.title, w.title)) matched = hit;
+      }
+    } catch {}
+  }
+  if (matched && !isAdultItem(matched)) {
+    await persistWebMatch(env, w, matched);
+    const vod = toVod(mergeWebIntoRow(matched, w), true);
+    if (!vod.vod_play_url) vod.vod_remarks = (vod.vod_remarks ? vod.vod_remarks + " · " : "") + "暂无播放源";
+    return vod;
+  }
+  return toWebVod(w, true);
+}
 async function resolveDetail(env, idsParam) {
   requireDb(env);
   const ids = str(idsParam).split(",").map((s) => s.trim()).filter(Boolean);
   const found = [];
+  let webCands = null;
   for (const id of ids) {
+    if (/^web:\d+$/.test(id)) {
+      const vod = await resolveWebDetail(env, parseInt(id.slice(4), 10));
+      if (vod) found.push(vod);
+      continue;
+    }
     let row = null, sourceId = 0, sourceVodId = id;
     const idx = id.indexOf(":");
     const head = idx > 0 ? id.slice(0, idx) : "";
@@ -537,17 +783,21 @@ async function resolveDetail(env, idsParam) {
       row = await env.DB.prepare("SELECT * FROM items WHERE source_vod_id = ? ORDER BY updated_at DESC LIMIT 1").bind(id).first();
       if (row) { sourceId = row.source_id; sourceVodId = row.source_vod_id; }
     }
-    if (row && row.play_url) { found.push(row); continue; }
-    // 本地没有或没播放地址：问上游兜底，失败则退回本地行（没有就跳过）
-    try {
-      const sources = await listSearchableSources(env);
-      const targets = sourceId ? sources.filter((s) => s.id === sourceId) : sources;
-      const settled = await Promise.allSettled(targets.map((s) => fetchUpstreamDetail(env, s, sourceVodId)));
-      const hit = settled.map((r) => (r.status === "fulfilled" ? r.value : null)).find((r) => r && r.play_url)
-        || settled.map((r) => (r.status === "fulfilled" ? r.value : null)).find(Boolean);
-      if (hit) row = hit;
-    } catch {}
-    if (row && !isAdultItem(row)) found.push(row);
+    if (!row || !row.play_url) {
+      // 本地没有或没播放地址：问上游兜底，失败则退回本地行（没有就跳过）
+      try {
+        const sources = await listSearchableSources(env);
+        const targets = sourceId ? sources.filter((s) => s.id === sourceId) : sources;
+        const settled = await Promise.allSettled(targets.map((s) => fetchUpstreamDetail(env, s, sourceVodId)));
+        const hit = settled.map((r) => (r.status === "fulfilled" ? r.value : null)).find((r) => r && r.play_url)
+          || settled.map((r) => (r.status === "fulfilled" ? r.value : null)).find(Boolean);
+        if (hit) row = hit;
+      } catch {}
+    }
+    if (row && !isAdultItem(row)) {
+      if (!webCands) webCands = await queryWebCandidates(env, "", 300);
+      found.push(toVod(enrichRowWithWeb(row, webCands), true));
+    }
   }
   return found;
 }
@@ -722,7 +972,7 @@ async function fetchPublicHtml(url, env) {
 }
 async function saveWebItem(env, sourceId, url, meta) {
   await env.DB.prepare(`INSERT INTO web_items (source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,raw_json,collected_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now')) ON CONFLICT(source_id,canonical_url) DO UPDATE SET title=excluded.title,description=excluded.description,image_url=excluded.image_url,site_name=excluded.site_name,media_type=excluded.media_type,year=excluded.year,director=excluded.director,actors=excluded.actors,duration=excluded.duration,rating=excluded.rating,raw_json=excluded.raw_json,collected_at=datetime('now'),updated_at=datetime('now')`)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now')) ON CONFLICT(source_id,canonical_url) DO UPDATE SET title=excluded.title,description=excluded.description,image_url=excluded.image_url,site_name=excluded.site_name,media_type=excluded.media_type,year=excluded.year,director=excluded.director,actors=excluded.actors,duration=excluded.duration,rating=excluded.rating,raw_json=excluded.raw_json,matched_source_id=NULL,matched_vod_id='',matched_at=NULL,collected_at=datetime('now'),updated_at=datetime('now')`)
     .bind(sourceId, url, meta.title, meta.description, meta.image_url, meta.site_name, meta.media_type, String(meta.year || '').slice(0, 30), meta.director, meta.actors, String(meta.duration || '').slice(0, 80), String(meta.rating || '').slice(0, 40), JSON.stringify(meta.raw || {}).slice(0, 12000)).run();
 }
 async function collectOneWebUrl(env, source, url, taskId) {
@@ -734,6 +984,11 @@ async function collectOneWebUrl(env, source, url, taskId) {
   if (!meta.title) throw new Error('页面未发现可识别的标题元数据');
   if (isAdultWebMeta(meta)) throw new Error('命中成人/伦理/三级/色情/情色硬排除，未入库');
   await saveWebItem(env, source.id, page.finalUrl, meta);
+  // 采完顺手匹配一次可播条目并记下，App 首页/详情直接出合并卡
+  try {
+    const w = await env.DB.prepare("SELECT * FROM web_items WHERE source_id=? AND canonical_url=?").bind(source.id, page.finalUrl).first();
+    if (w) await findMatchedItem(env, w);
+  } catch {}
   await env.DB.prepare("INSERT INTO collection_logs (task_id,source_id,url,status,title,message) VALUES (?,?,?,'success',?,'网页资料已更新')").bind(taskId, source.id, page.finalUrl, meta.title).run();
   return { url: page.finalUrl, title: meta.title };
 }

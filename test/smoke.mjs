@@ -217,13 +217,42 @@ const webSid = webSrc.data.source && webSrc.data.source.id;
 check("web source created", webSrc.status === 201 && !!webSid, JSON.stringify(webSrc.data).slice(0, 160));
 const webAdultKw = await req("POST", "/api/admin/web-search", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, keyword: "成人" }) });
 check("web adult keyword -> 400", webAdultKw.status === 400, "got " + webAdultKw.status);
-await req("POST", "/api/admin/web-import", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, urls: ["http://127.0.0.1:8788/web/detail.html", "http://127.0.0.1:8788/web/adult.html"] }) });
+await req("POST", "/api/admin/web-import", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, urls: ["http://127.0.0.1:8788/web/detail.html", "http://127.0.0.1:8788/web/adult.html", "http://127.0.0.1:8788/web/match.html", "http://127.0.0.1:8788/web/unmatched.html", "http://127.0.0.1:8788/web/nosource.html"] }) });
 let webItems = [];
-for (let i = 0; i < 20 && !webItems.length; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
-check("web import collected 1, adult page filtered", webItems.length === 1 && webItems[0].title === "网页测试片", JSON.stringify(webItems).slice(0, 200));
+for (let i = 0; i < 30 && webItems.length < 4; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
+check("web import collected 4, adult page filtered", webItems.length === 4 && webItems.some((x) => x.title === "网页测试片"), JSON.stringify(webItems.map((x) => x.title)));
 await req("POST", "/api/admin/web-search", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, keyword: "测试" }) });
-for (let i = 0; i < 20 && webItems.length < 2; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
-check("web search collected detail2", webItems.length === 2, JSON.stringify(webItems.map((x) => x.canonical_url)));
+for (let i = 0; i < 30 && webItems.length < 5; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
+check("web search collected detail2", webItems.length === 5, JSON.stringify(webItems.map((x) => x.canonical_url)));
+
+// 网页资料合并进 App：匹配补大海报且不重复出卡 / 未匹配搜索可见 / 首页带网页卡 / 详情现搜补播放 / 找不到不崩 / 成人不进
+const webOnly = webItems.find((x) => x.title === "网页独有剧") || {};
+const webNoSrc = webItems.find((x) => x.title === "找不到的剧XYZ") || {};
+const searchMatch = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测试片目101")));
+check("web matched: big poster enriched, no web: dup card",
+  (searchMatch.data.list || []).some((x) => x.vod_name === "测试片目101" && (x.vod_pic || "").includes("big-poster-1200x1800") && (x.vod_remarks || "").includes("评分8.8"))
+  && !(searchMatch.data.list || []).some((x) => String(x.vod_id).startsWith("web:") && x.vod_name === "测试片目101"),
+  JSON.stringify(searchMatch.data.list).slice(0, 300));
+const searchWebOnly = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("独有关键词")));
+check("web unmatched visible in search as web:<id>",
+  (searchWebOnly.data.list || []).some((x) => x.vod_id === "web:" + webOnly.id && x.vod_name === "网页独有剧"),
+  JSON.stringify(searchWebOnly.data).slice(0, 300));
+const homeList = await req("GET", cmsPath("/api.php/provide/vod/?ac=list&pg=1&limit=50"));
+check("home list carries web cards deduped",
+  (homeList.data.list || []).some((x) => x.vod_id === "web:" + webOnly.id)
+  && (homeList.data.list || []).filter((x) => x.vod_name === "网页测试片").length === 1
+  && !(homeList.data.list || []).some((x) => String(x.vod_id).startsWith("web:") && x.vod_name === "测试片目101"),
+  JSON.stringify((homeList.data.list || []).map((x) => x.vod_id + ":" + x.vod_name)).slice(0, 400));
+const detailWeb = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent("web:" + webOnly.id)));
+const dw0 = (detailWeb.data.list || [])[0] || {};
+check("web detail resolves play_url via upstream search", detailWeb.data.code === 1 && !!dw0.vod_play_url && (dw0.vod_pic || "").includes("web-only-800x1200"), JSON.stringify(detailWeb.data).slice(0, 300));
+const detailWeb2 = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent("web:" + webOnly.id)));
+check("web detail again (match remembered) has play_url", !!(((detailWeb2.data.list || [])[0] || {}).vod_play_url), JSON.stringify(detailWeb2.data).slice(0, 200));
+const detailNoSrc = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent("web:" + webNoSrc.id)));
+const dn0 = (detailNoSrc.data.list || [])[0] || {};
+check("web detail no source -> 暂无播放源, no crash", detailNoSrc.data.code === 1 && dn0.vod_name === "找不到的剧XYZ" && !dn0.vod_play_url && (dn0.vod_remarks || "").includes("暂无播放源"), JSON.stringify(detailNoSrc.data).slice(0, 300));
+const searchAdultWeb = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("成人测试页")));
+check("adult web page never enters app", searchAdultWeb.data.total === 0 && (searchAdultWeb.data.list || []).length === 0, JSON.stringify(searchAdultWeb.data).slice(0, 200));
 const webDel = await req("DELETE", "/api/admin/web-sources/" + webSid, { auth: "bearer" });
 const webAfterDel = await req("GET", "/api/admin/web-items", { auth: "bearer" });
 check("web delete cleans items", webDel.status === 200 && (webAfterDel.data.items || []).length === 0, JSON.stringify(webAfterDel.data).slice(0, 120));
