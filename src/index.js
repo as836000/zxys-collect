@@ -305,8 +305,8 @@ function toVod(row, detail) {
 }
 // 性能：列表/合并只查窄列，绝不 SELECT * 拉 raw_json/content/play_url 大字段（2026-12-18 线上 D1 过载 500 根因）
 const CMS_MAX_LIMIT = 30;
-const ITEM_LIST_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,actor,director,source_time,(play_url<>'') AS has_play,check_status";
-const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time";
+const ITEM_LIST_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,actor,director,source_time,(play_url<>'') AS has_play,check_status,check_fails";
+const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time,check_status,check_fails";
 const WEB_COLS = "id,source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,collected_at,updated_at,matched_source_id,matched_vod_id,matched_at";
 // ---------- 网页资料合并进 App 输出 ----------
 // 匹配：规范化片名（去空格/标点）相等 + 季数兼容（一方没写季数可配，第一季≠第二季）+ 年份兼容（都有则须相等）。
@@ -354,6 +354,28 @@ function imageScore(u) {
   if (/original|large|big/i.test(s)) score += 600;
   if (/270|small|thumb|mini/i.test(s)) score -= 200;
   return score;
+}
+// 能播优先：dead 最后、嫌疑(check_fails>0)次之、无播放地址再后（2026-12-18 量子整源404占搜索第一播不了）
+function playRank(r) {
+  if (!r) return 9;
+  if (r.check_status === "dead") return 3;
+  if (Number(r.check_fails) > 0) return 2;
+  if (!(r.has_play || r.play_url)) return 1;
+  return 0;
+}
+function sortPlayableFirst(rows) {
+  return rows.sort((a, b) => playRank(a) - playRank(b));
+}
+// 搜索同片多源只出一条（能播的已排前，保留第一条；年份不同不合并）
+function dedupeSearchVods(list) {
+  const seen = new Set(), out = [];
+  for (const v of list || []) {
+    const p = titleParts(v.vod_name || "");
+    const key = p.base ? p.base + "|" + p.season + "|" + extractYear(v.vod_year) : "id:" + v.vod_id;
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(v);
+  }
+  return out;
 }
 function mergeWebIntoRow(row, w) {
   const out = { ...row };
@@ -431,7 +453,7 @@ async function findMatchedItem(env, w, cache) {
     if (w.matched_source_id && w.matched_vod_id) {
       found = await env.DB.prepare("SELECT " + ITEM_DETAIL_COLS + " FROM items WHERE source_id=? AND source_vod_id=?")
         .bind(w.matched_source_id, w.matched_vod_id).first();
-      if (found && (isAdultItem(found) || !titlesMatch(found.title, w.title))) found = null;
+      if (found && (isAdultItem(found) || !titlesMatch(found.title, w.title) || playRank(found) >= 2)) found = null;
     }
     if (!found) {
       const core = coreTitle(w.title).replace(/\s+/g, "");
@@ -447,7 +469,7 @@ async function findMatchedItem(env, w, cache) {
         if (candidates.some((r) => titlesMatch(r.title, w.title) && yearsCompatible(r.year, w.year))) break;
       }
       const hits = candidates.filter((r) => !isAdultItem(r) && titlesMatch(r.title, w.title) && yearsCompatible(r.year, w.year));
-      hits.sort((a, b) => (b.play_url ? 1 : 0) - (a.play_url ? 1 : 0));
+      sortPlayableFirst(hits);
       found = hits[0] || null;
     }
   } catch { found = null; }
@@ -469,7 +491,7 @@ async function batchMatchWebItems(env, cands) {
     const byKey = new Map((res.results || []).map((r) => [r.source_id + ":" + r.source_vod_id, r]));
     for (const w of stored) {
       const hit = byKey.get(w.matched_source_id + ":" + str(w.matched_vod_id));
-      if (hit && !isAdultItem(hit) && titlesMatch(hit.title, w.title)) out.set(w.id, hit);
+      if (hit && !isAdultItem(hit) && titlesMatch(hit.title, w.title) && playRank(hit) < 2) out.set(w.id, hit);
     }
   }
   const rest = list.filter((w) => !out.has(w.id));
@@ -484,7 +506,7 @@ async function batchMatchWebItems(env, cands) {
       const toPersist = [];
       for (const w of rest) {
         const hits = rows.filter((r) => titlesMatch(r.title, w.title) && yearsCompatible(r.year, w.year));
-        hits.sort((a, b) => (b.has_play ? 1 : 0) - (a.has_play ? 1 : 0));
+        sortPlayableFirst(hits);
         if (hits[0]) { out.set(w.id, hits[0]); toPersist.push([w, hits[0]]); }
       }
       if (toPersist.length) {
@@ -537,8 +559,8 @@ function buildWhere(sp, excludeIds, playableOnly) {
   if (lang) { conds.push("lang = ?"); binds.push(lang); }
   const sid = clampInt(sp.get("source_id") || sp.get("source"), 0, 0, 2147483647);
   if (sid > 0) { conds.push("source_id = ?"); binds.push(sid); }
-  // 首页/浏览只出能播的：有播放地址且未标 dead（搜索保留全部并标注可能失效）
-  if (playableOnly) conds.push("play_url <> '' AND COALESCE(check_status,'') <> 'dead'");
+  // 首页/浏览只出能播的：有播放地址、未标 dead、也无失效嫌疑（搜索保留全部，dead 排最后并标注）
+  if (playableOnly) conds.push("play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0) = 0");
   if (excludeIds && excludeIds.length) {
     conds.push("id NOT IN (" + excludeIds.map(() => "?").join(",") + ")");
     binds.push(...excludeIds);
@@ -554,7 +576,8 @@ async function queryList(env, sp, opts = {}) {
   const qLimit = opts.limit !== undefined ? opts.limit : limit;
   const qOffset = opts.offset !== undefined ? opts.offset : (page - 1) * limit;
   const rowsRes = await env.DB.prepare(
-    "SELECT " + ITEM_LIST_COLS + " FROM items" + where + " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
+    "SELECT " + ITEM_LIST_COLS + " FROM items" + where +
+    " ORDER BY (COALESCE(check_status,'')='dead') ASC, (COALESCE(check_fails,0)>0) ASC, (play_url='') ASC, updated_at DESC, id DESC LIMIT ? OFFSET ?"
   ).bind(...binds, qLimit, qOffset).all();
   const rows = rowsRes.results || [];
   let total;
@@ -600,7 +623,8 @@ async function queryMergedListFresh(env, sp) {
     if (hasFilter) {
       const q = await queryList(env, sp, { playableOnly: !wd });
       const cands = await queryWebForRows(env, q.rows);
-      return { page, pagecount: q.pagecount, limit, total: q.total, list: q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false)) };
+      const vods = q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false));
+      return { page, pagecount: q.pagecount, limit, total: q.total, list: wd ? dedupeSearchVods(vods) : vods };
     }
     let cands = await queryWebCandidates(env, wd, limit + 10);
     if (yearFilter) cands = cands.filter((w) => extractYear(w.year) === yearFilter);
@@ -614,6 +638,7 @@ async function queryMergedListFresh(env, sp) {
       const matched = matchMap.get(w.id) || null;
       // 首页（无关键词）网页卡必须已匹配到能播条目；未匹配/暂无播放源只在搜索里出
       if (!wd && (!matched || !matched.has_play || matched.check_status === "dead")) { seenWeb.add(key); continue; }
+      if (wd && matched && playRank(matched) >= 2) { seenWeb.add(key); continue; }
       if (matched) {
         if (seenItem.has(matched.id)) { seenWeb.add(key); continue; }
         seenItem.add(matched.id);
@@ -636,7 +661,7 @@ async function queryMergedListFresh(env, sp) {
     return {
       page, limit, total,
       pagecount: limit ? Math.ceil(total / limit) : 0,
-      list: page === 1 ? [...front, ...itemVods] : itemVods,
+      list: wd ? dedupeSearchVods(page === 1 ? [...front, ...itemVods] : itemVods) : (page === 1 ? [...front, ...itemVods] : itemVods),
     };
   } catch (e) {
     // 合并补全失败（D1 过载等）降级为纯 items 列表，绝不整请求 500
@@ -649,7 +674,7 @@ async function queryClasses(env) {
   requireDb(env);
   if (classesCache.cls && Date.now() - classesCache.at < 900000) return classesCache.cls;
   const res = await env.DB.prepare(
-    "SELECT category, COUNT(*) AS c FROM items WHERE category <> '' AND play_url <> '' AND COALESCE(check_status,'') <> 'dead' GROUP BY category"
+    "SELECT category, COUNT(*) AS c FROM items WHERE category <> '' AND play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 GROUP BY category"
   ).all();
   const counts = new Map((res.results || []).map((r) => [r.category, r.c]));
   const cls = CATEGORY_ORDER.filter((c) => counts.get(c) > 0)
@@ -681,7 +706,7 @@ async function signedM3u8Url(env, origin, rawUrl) {
   const exp = Math.floor(Date.now() / 1000) + M3U8_SIGN_TTL;
   const u = b64urlEncode(rawUrl);
   const sig = (await hmacHex(env.ADMIN_TOKEN, "m3u8." + u + "." + exp)).slice(0, 32);
-  return origin + "/m3u8?u=" + u + "&exp=" + exp + "&sig=" + sig;
+  return origin + "/m3u8/play.m3u8?u=" + u + "&exp=" + exp + "&sig=" + sig;
 }
 async function rewriteVodPlayUrls(env, origin, vod) {
   if (!vod || !vod.vod_play_url || !env.ADMIN_TOKEN) return vod;
@@ -811,7 +836,7 @@ async function fetchPlaylistText(env, rawUrl) {
         current = new URL(loc, current).toString();
         continue;
       }
-      if (!res.ok) throw new Error("upstream HTTP " + res.status);
+      if (!res.ok) { const e = new Error("upstream HTTP " + res.status); e.status = res.status; throw e; }
       const text = await res.text();
       if (text.length > MAX_UPSTREAM_BYTES) throw new Error("playlist too large");
       return { text, finalUrl: current };
@@ -834,12 +859,9 @@ async function handleM3u8(env, req, url, ctx) {
     if (!(await hasValidSession(env, req))) return json({ error: "unauthorized" }, 401);
   }
   if (validateUpstreamUrl(rawUrl, env)) return json({ error: "blocked url" }, 400);
-  // Cache API 缓存清洗结果 10 分钟（不写 D1）
+  // 清洗结果缓存只作上游临时故障兜底：每次先回源验证，原列表 404/410 说明线路已死，
+  // 删缓存并 fail-open 回原地址让播放器快速换线，绝不拿旧缓存装活（2026-12-18 量子线已死还回缓存列表）
   const cacheKey = new Request(url.origin + "/m3u8-cache?u=" + u);
-  try {
-    const hit = await caches.default.match(cacheKey);
-    if (hit) return hit;
-  } catch {}
   try {
     const { text, finalUrl } = await fetchPlaylistText(env, rawUrl);
     let outText = null, removed = 0;
@@ -880,12 +902,20 @@ async function handleM3u8(env, req, url, ctx) {
       if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put;
     } catch {}
     return res;
-  } catch {
+  } catch (e) {
+    if (e && (e.status === 404 || e.status === 410)) {
+      try { await caches.default.delete(cacheKey); } catch {}
+      return failOpen();
+    }
+    try {
+      const hit = await caches.default.match(cacheKey);
+      if (hit) return hit;
+    } catch {}
     return failOpen();
   }
 }
 
-async function handleCms(env, url) {
+async function handleCms(env, url, ctx) {
   const sp = url.searchParams;
   const ac = (sp.get("ac") || "videolist").toLowerCase();
   if (ac === "detail") {
@@ -900,6 +930,8 @@ async function handleCms(env, url) {
   const page = clampInt(sp.get("pg") || sp.get("page"), 1, 1, 100000);
   if (wd && page === 1) {
     try { await searchUpstream(env, wd); } catch {}
+    // 网页资料自动采集走 waitUntil 后台跑，不拖慢本次搜索返回
+    if (ctx && ctx.waitUntil) ctx.waitUntil(autoCollectWebOnSearch(env, ctx, wd).catch(() => {}));
   }
   if (ac === "list") {
     let cls = [];
@@ -1189,6 +1221,35 @@ async function resolveWebDetail(env, webId) {
   }
   return toWebVod(w, true);
 }
+// 详情合并同片其他源的线路：播放器点开一条就能在详情里换到能播的线，不用退回搜索换条目。
+// 顺序：能播条目的线在前；同条目内 m3u8 直链线优先于分享页线（分享页靠嗅探、常失败）。
+async function mergeSameTitleLines(env, row, vod) {
+  try {
+    const res = await env.DB.prepare(
+      "SELECT " + ITEM_DETAIL_COLS + " FROM items WHERE title = ? AND id <> ? AND play_url <> '' " +
+      "ORDER BY (COALESCE(check_status,'')='dead') ASC, (COALESCE(check_fails,0)>0) ASC, updated_at DESC LIMIT 5"
+    ).bind(row.title, row.id).all();
+    const others = (res.results || []).filter((r) => !isAdultItem(r) && titlesMatch(r.title, row.title) && yearsCompatible(r.year, row.year));
+    if (!others.length) return vod;
+    const entries = [];
+    const collect = (r) => {
+      const froms = str(r.play_from).split("$$$"), urls = str(r.play_url).split("$$$");
+      urls.forEach((u, i) => {
+        if (!u.trim()) return;
+        entries.push({ from: (froms[i] || ("线路" + (i + 1))).trim(), url: u, rank: playRank(r), m3u8: /\.m3u8(\?|$)/i.test(u) ? 0 : 1 });
+      });
+    };
+    collect(row); others.forEach(collect);
+    entries.sort((a, b) => a.rank - b.rank || a.m3u8 - b.m3u8);
+    const seenFrom = new Set(), fromOut = [], urlOut = [];
+    for (const e of entries) {
+      if (seenFrom.has(e.from) || fromOut.length >= 6) continue;
+      seenFrom.add(e.from); fromOut.push(e.from); urlOut.push(e.url);
+    }
+    if (fromOut.length) { vod.vod_play_from = fromOut.join("$$$"); vod.vod_play_url = urlOut.join("$$$"); }
+  } catch {}
+  return vod;
+}
 async function resolveDetail(env, idsParam) {
   requireDb(env);
   const ids = str(idsParam).split(",").map((s) => s.trim()).filter(Boolean);
@@ -1225,7 +1286,9 @@ async function resolveDetail(env, idsParam) {
     }
     if (row && !isAdultItem(row)) {
       if (!webCands) webCands = await queryWebForRows(env, [row]);
-      found.push(toVod(enrichRowWithWeb(row, webCands), true));
+      const vod = toVod(enrichRowWithWeb(row, webCands), true);
+      await mergeSameTitleLines(env, row, vod);
+      found.push(vod);
     }
   }
   return found;
@@ -1308,7 +1371,7 @@ async function syncCronBatch(env) {
 }
 
 
-// ---------- 播放源检测：Cron 分批抽查首条线路，明确失效连续2次标 dead ----------
+// ---------- 播放源检测：Cron 分批抽查 m3u8 线路（无 m3u8 才查首线），明确失效连续2次标 dead ----------
 // 节奏：每轮(30分钟)最多30条（嫌疑/已dead优先复查10 + 最久没查20），日约1440次检测、
 // D1 写约1440行/天（只更新检测字段），4000条库约3天轮一遍。误杀防护：超时/403/405/5xx
 // 一律不算死（防盗链认 UA/Referer），只有 404/410/域名解析失败记失败，连续2次才 dead。
@@ -1316,6 +1379,31 @@ const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 function firstPlayUrl(playUrl) {
   const m = str(playUrl).match(/https?:\/\/[^\s$#]+/i);
   return m ? m[0] : "";
+}
+// 每条线路取第一集地址；优先 m3u8 直链线（量子第一线是 share 分享页，查它通不代表能播，
+// 2026-12-18 藏海传 lzm3u8 已404而分享页还活着，检测一直没标 dead 就是这个漏）
+function playLineUrls(playUrl) {
+  const m3u8 = [], other = [];
+  for (const line of str(playUrl).split("$$$")) {
+    const firstEp = line.split("#")[0] || "";
+    const i = firstEp.indexOf("$");
+    const u = (i >= 0 ? firstEp.slice(i + 1) : firstEp).trim();
+    if (!/^https?:\/\//i.test(u)) continue;
+    (/\.m3u8(\?|$)/i.test(u) ? m3u8 : other).push(u);
+  }
+  return { m3u8, other };
+}
+async function probeItemPlay(env, playUrl) {
+  const { m3u8, other } = playLineUrls(playUrl);
+  const targets = m3u8.length ? m3u8.slice(0, 3) : other.slice(0, 1);
+  if (!targets.length) return "unknown";
+  let sawUnknown = false;
+  for (const u of targets) {
+    const v = await probePlayUrl(u, env);
+    if (v === "ok") return "ok";
+    if (v === "unknown") sawUnknown = true;
+  }
+  return sawUnknown ? "unknown" : "dead";
 }
 async function probePlayUrl(url, env) {
   if (validateUpstreamUrl(url, env)) return "unknown";
@@ -1362,8 +1450,7 @@ async function runPlayChecks(env, limit) {
   let ok = 0, dead = 0, unknown = 0, newlyDead = 0;
   for (let i = 0; i < rows.length; i += 5) {
     await Promise.all(rows.slice(i, i + 5).map(async (row) => {
-      const url = firstPlayUrl(row.play_url);
-      const verdict = url ? await probePlayUrl(url, env) : "unknown";
+      const verdict = await probeItemPlay(env, row.play_url);
       let fails = Number(row.check_fails) || 0;
       let status = row.check_status || "";
       if (verdict === "ok") { ok++; fails = 0; status = ""; }
@@ -1483,6 +1570,7 @@ async function collectOneWebUrl(env, source, url, taskId, keyword) {
   if (finalHost !== base.hostname && !finalHost.endsWith('.' + base.hostname)) throw new Error('网页重定向到了采集源域名之外，已拒绝');
   const meta = parseWebMetadata(page.html, page.finalUrl);
   if (!meta.title) throw new Error('页面未发现可识别的标题元数据');
+  if (meta.site_name) meta.title = meta.title.replace(new RegExp("\\s*[-—|]\\s*" + meta.site_name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*$"), "").trim() || meta.title;
   if (isAdultWebMeta(meta)) throw new Error('命中成人/伦理/三级/色情/情色硬排除，未入库');
   // 关键词搜索相关性：标题不含关键词的（搜索页侧栏推荐等）不入库
   if (keyword) { const norm = (t) => String(t || '').replace(/[\s\-—_·:：,，.。!！?？《》「」『』()（）\[\]]/g, ''); if (!norm(meta.title).includes(norm(keyword))) throw new Error('与关键词不相关，未入库：' + meta.title); }
@@ -1523,6 +1611,7 @@ async function runWebTask(env, taskId) {
     if (!results.length && !rest.length) throw new Error('本任务没有成功采集到影视资料');
     await env.DB.prepare("UPDATE web_sources SET last_collect_at=datetime('now'),last_error='',updated_at=datetime('now') WHERE id=?").bind(source.id).run();
     await env.DB.prepare("UPDATE collection_tasks SET status='success',finished_at=datetime('now'),error='' WHERE id=?").bind(taskId).run();
+    mergedListCache.clear();
   } catch (e) {
     const msg = String(e.message || e).slice(0, 1000); await env.DB.prepare("UPDATE collection_tasks SET status=CASE WHEN attempts<max_attempts THEN 'queued' ELSE 'failed' END,error=?,finished_at=datetime('now') WHERE id=?").bind(msg, taskId).run();
     if (task.source_id) await env.DB.prepare('UPDATE web_sources SET last_error=? WHERE id=?').bind(msg, task.source_id).run();
@@ -1534,6 +1623,30 @@ async function queueWebTask(env, ctx, sourceId, type, payload) {
   return { task_id: id, status: 'queued' };
 }
 
+// 播放器搜索自动采网页资料（2026-12-18 Lin 追加）：带 wd 搜索时后台异步对已启用网页源
+// 按关键词各采一遍，不拖慢搜索返回；同词同源 24 小时内只采一次（查任务表去重，守 D1/CF 额度）；
+// 成人词不采。采到的资料下次搜索/详情自动合并大海报（runWebTask 成功后清列表缓存）。
+async function autoCollectWebOnSearch(env, ctx, keyword) {
+  const kw = str(keyword).trim().slice(0, 100);
+  if (kw.length < 2 || ADULT_BLOCK_RE.test(kw)) return;
+  let sources = [];
+  try {
+    const res = await env.DB.prepare(
+      "SELECT id FROM web_sources WHERE enabled=1 AND search_url_template <> '' ORDER BY id LIMIT 4"
+    ).all();
+    sources = res.results || [];
+  } catch { return; }
+  const payload = JSON.stringify({ keyword: kw });
+  for (const src of sources) {
+    try {
+      const recent = await env.DB.prepare(
+        "SELECT id FROM collection_tasks WHERE source_id=? AND task_type='search' AND payload=? AND created_at > datetime('now','-24 hours') LIMIT 1"
+      ).bind(src.id, payload).first();
+      if (recent) continue;
+      await queueWebTask(env, ctx, src.id, "search", { keyword: kw });
+    } catch {}
+  }
+}
 async function runWebMaintenance(env) {
   // 日志清理：30 天前的同步/采集日志与已完成任务删掉，防 D1 存储慢慢涨
   try { await env.DB.batch([
@@ -2481,7 +2594,7 @@ async function handleRequest(req, env, ctx) {
     return html(adminPage());
   }
 
-  if (path === "/m3u8" && (method === "GET" || method === "HEAD")) {
+  if ((path === "/m3u8" || path === "/m3u8/play.m3u8") && (method === "GET" || method === "HEAD")) {
     try { return await handleM3u8(env, req, url, ctx); } catch { return json({ error: "m3u8 failed" }, 500); }
   }
   const isCmsPath =
@@ -2494,14 +2607,14 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v2?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = !url.searchParams.get("wd");
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
       if (hit) return hit;
     } catch {}
     try {
-      const res = await handleCms(env, url);
+      const res = await handleCms(env, url, ctx);
       if (res.status === 200) {
         const ac = (url.searchParams.get("ac") || "").toLowerCase();
         const ttl = ac === "detail" ? 600 : 300;

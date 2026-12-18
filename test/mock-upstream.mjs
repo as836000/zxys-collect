@@ -38,10 +38,13 @@ function makeItem(id, extra = {}) {
 const PAGES = {
   1: [makeItem(101), makeItem(102)],
   2: [makeItem(103), makeItem(101, { vod_remarks: "更新HD", vod_time: "2026-12-17 09:00:00" })],
-  3: [makeItem(104), makeItem(105, { vod_play_url: "第1集$http://127.0.0.1:8788/dead105.m3u8" })],
+  3: [makeItem(104), makeItem(105, { vod_play_url: "第1集$http://127.0.0.1:8788/dead105.m3u8" }),
+    // 同名死源条目：第一线分享页、第二线 m3u8 已 404（仿量子藏海传，检测须查 m3u8 线）
+    makeItem(106, { vod_name: "测试片目101", vod_play_from: "分享线$$$m3u8线", vod_play_url: "第1集$http://127.0.0.1:8788/share106$$$第1集$http://127.0.0.1:8788/dead106.m3u8" })],
 };
 const PAGECOUNT = 3;
-const ALL = [makeItem(101), makeItem(102), makeItem(103), makeItem(104), makeItem(105, { vod_play_url: "第1集$http://127.0.0.1:8788/dead105.m3u8" })];
+const ALL = [makeItem(101), makeItem(102), makeItem(103), makeItem(104), makeItem(105, { vod_play_url: "第1集$http://127.0.0.1:8788/dead105.m3u8" }),
+  makeItem(106, { vod_name: "测试片目101", vod_play_from: "分享线$$$m3u8线", vod_play_url: "第1集$http://127.0.0.1:8788/share106$$$第1集$http://127.0.0.1:8788/dead106.m3u8" })];
 // 只在上游、同步分页采不到的条目（测搜索透传/详情兜底/成人过滤）
 const EXTRA = [
   makeItem(201, { vod_name: "上游独有剧", vod_sub: "同步采不到" }),

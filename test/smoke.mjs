@@ -89,17 +89,17 @@ let stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
 check("stats items=6 after sync-all", stats.items === 6, JSON.stringify(stats));
 
 const syncStd = await req("POST", "/api/admin/sources/" + std.id + "/sync?wait=1&pages=3", { auth: "bearer" });
-check("std sync pg3 fetched=2 wraps to 1", syncStd.data.result.fetched === 2 && syncStd.data.result.next_page === 1, JSON.stringify(syncStd.data.result));
+check("std sync pg3 fetched=3 wraps to 1", syncStd.data.result.fetched === 3 && syncStd.data.result.next_page === 1, JSON.stringify(syncStd.data.result));
 stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
-check("stats items=8 after pg3", stats.items === 8, JSON.stringify(stats));
+check("stats items=9 after pg3", stats.items === 9, JSON.stringify(stats));
 
 await req("POST", "/api/admin/sources/" + std.id + "/sync?wait=1&pages=2", { auth: "bearer" });
 stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
-check("re-sync dedupe items still 8", stats.items === 8, JSON.stringify(stats));
+check("re-sync dedupe items still 9", stats.items === 9, JSON.stringify(stats));
 const detail101 = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(std.id + ":101")));
 const d0 = (detail101.data.list || [])[0] || {};
 check("detail 101 updated remarks", d0.vod_remarks === "更新HD", JSON.stringify(d0.vod_remarks));
-check("detail play fields ($/#)", (d0.vod_play_from || "") === "测试线路" && (d0.vod_play_url || "").includes("第1集$") && (d0.vod_play_url || "").includes("#第2集$"), JSON.stringify(d0.vod_play_url));
+check("detail play fields ($/#)", (d0.vod_play_from || "").startsWith("测试线路") && (d0.vod_play_url || "").includes("第1集$") && (d0.vod_play_url || "").includes("#第2集$"), JSON.stringify(d0.vod_play_url));
 check("detail actor/director/content", !!d0.vod_actor && !!d0.vod_director && !!d0.vod_content, JSON.stringify(Object.keys(d0)));
 const detailCookie = await req("GET", "/api.php/provide/vod/?ac=videolist&limit=1", { cookie: sessionCookie });
 check("cms via web cookie also ok", detailCookie.status === 200 && detailCookie.data.code === 1, "got " + detailCookie.status);
@@ -112,7 +112,7 @@ check("unsupported added no items", stats.items === beforeItems, JSON.stringify(
 
 // 输出接口（带 tk）
 const list1 = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&pg=1&limit=2"));
-check("videolist shape total=8 pagecount=4", list1.data.code === 1 && list1.data.list.length === 2 && list1.data.total === 8 && list1.data.pagecount === 4, JSON.stringify(list1.data).slice(0, 200));
+check("videolist shape total=9 pagecount=5", list1.data.code === 1 && list1.data.list.length === 2 && list1.data.total === 9 && list1.data.pagecount === 5, JSON.stringify(list1.data).slice(0, 200));
 check("videolist composite vod_id", list1.data.list.every((x) => /^\d+:/.test(x.vod_id) && x.vod_name && "vod_pic" in x), JSON.stringify(list1.data.list[0]));
 const search = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测试片目104")));
 // 搜索透传：变体源本地没采到 104，上游问到后入库，std+variant 共 2 条
@@ -120,7 +120,7 @@ check("search upstream passthrough total=2", search.data.total === 2, JSON.strin
 const byType = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&t=1"));
 check("filter t=1 total=5", byType.data.total === 5, JSON.stringify(byType.data.total));
 const byYear = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&year=2026"));
-check("filter year=2026 total=9 (含搜索透传的 variant:104)", byYear.data.total === 9, JSON.stringify(byYear.data.total));
+check("filter year=2026 total=10 (含搜索透传的 variant:104)", byYear.data.total === 10, JSON.stringify(byYear.data.total));
 const cls = await req("GET", cmsPath("/api.php/provide/vod/?ac=list"));
 check("ac=list class+list type_pid=0", Array.isArray(cls.data.class) && cls.data.class.length === 2 && cls.data.class.every((c) => c.type_pid === 0) && Array.isArray(cls.data.list), JSON.stringify(cls.data.class));
 const notFound = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=999999"));
@@ -153,10 +153,10 @@ check("generic source created with rights", created.status === 201 && !!gid && !
 if (gid) {
   await req("POST", "/api/admin/sources/" + gid + "/sync?wait=1&pages=1", { auth: "bearer" });
   stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
-  check("generic sync items=11", stats.items === 11, JSON.stringify(stats));
+  check("generic sync items=12", stats.items === 12, JSON.stringify(stats));
   await req("DELETE", "/api/admin/sources/" + gid, { auth: "bearer" });
   stats = (await req("GET", "/api/admin/stats", { auth: "bearer" })).data;
-  check("delete removes items (9)", stats.items === 9, JSON.stringify(stats));
+  check("delete removes items (10)", stats.items === 10, JSON.stringify(stats));
 }
 
 
@@ -272,6 +272,16 @@ const dn0 = (detailNoSrc.data.list || [])[0] || {};
 check("web detail no source -> 暂无播放源, no crash", detailNoSrc.data.code === 1 && dn0.vod_name === "找不到的剧XYZ" && !dn0.vod_play_url && (dn0.vod_remarks || "").includes("暂无播放源"), JSON.stringify(detailNoSrc.data).slice(0, 300));
 const searchAdultWeb = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("成人测试页")));
 check("adult web page never enters app", searchAdultWeb.data.total === 0 && (searchAdultWeb.data.list || []).length === 0, JSON.stringify(searchAdultWeb.data).slice(0, 200));
+// 搜索自动采网页资料：播放器带 wd 搜索后台异步采，同词 24 小时去重只建一个任务
+await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("网页测试片")));
+await new Promise((r) => setTimeout(r, 3000));
+await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("网页测试片")));
+await new Promise((r) => setTimeout(r, 1000));
+const autoTasks = ((await req("GET", "/api/admin/web-tasks?limit=100", { auth: "bearer" })).data.tasks || [])
+  .filter((t) => t.task_type === "search" && (t.payload || "").includes("网页测试片"));
+check("search auto-collects web sources once per keyword/24h", autoTasks.length === 1, JSON.stringify(autoTasks.map((t) => t.id + ":" + t.status)));
+const autoItems = (await req("GET", "/api/admin/web-items?q=" + encodeURIComponent("网页测试片"), { auth: "bearer" })).data.items || [];
+check("auto-collected web item in library", autoItems.some((x) => x.title === "网页测试片"), JSON.stringify(autoItems.map((x) => x.title)));
 // 性能回归（2026-12-18 线上 D1 过载 500）：limit=50 收紧不爆、连续请求全 200
 const perfLimit = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&pg=1&limit=50"));
 check("perf limit=50 capped <=30 and 200", perfLimit.status === 200 && perfLimit.data.limit <= 30 && (perfLimit.data.list || []).length <= 30, perfLimit.status + " limit=" + perfLimit.data.limit);
@@ -292,6 +302,13 @@ check("home excludes dead item 105", !(homeAfterDead.data.list || []).some((x) =
 const searchDead = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测试片目105")));
 const deadHit = (searchDead.data.list || []).find((x) => x.vod_name === "测试片目105");
 check("search keeps dead item annotated", !!deadHit && (deadHit.vod_remarks || "").includes("可能失效"), JSON.stringify(searchDead.data.list));
+// 同名多源：106 分享线活但 m3u8 线 404，检测查 m3u8 标 dead；搜索同片只出能播的一条
+const searchSame = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测试片目101")));
+const sameList = (searchSame.data.list || []).filter((x) => x.vod_name === "测试片目101");
+check("search same-title dedupe playable first", sameList.length === 1 && !sameList[0].vod_id.endsWith(":106"), JSON.stringify(searchSame.data.list));
+const detailMerged = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(std.id + ":106")));
+const dm0 = (detailMerged.data.list || [])[0] || {};
+check("detail merges same-title lines playable first", (dm0.vod_play_from || "").startsWith("测试线路") && (dm0.vod_play_from || "").includes("m3u8线"), JSON.stringify(dm0.vod_play_from));
 const webDel = await req("DELETE", "/api/admin/web-sources/" + webSid, { auth: "bearer" });
 const webAfterDel = await req("GET", "/api/admin/web-items", { auth: "bearer" });
 check("web delete cleans items", webDel.status === 200 && (webAfterDel.data.items || []).length === 0, JSON.stringify(webAfterDel.data).slice(0, 120));
@@ -300,11 +317,11 @@ check("web delete cleans items", webDel.status === 200 && (webAfterDel.data.item
 const detailAd = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(std.id + ":101")));
 const adVod = (detailAd.data.list || [])[0] || {};
 const epUrls = String(adVod.vod_play_url || "").split("#").map((e) => e.split("$")[1] || "");
-check("detail play_url rewritten to signed /m3u8", epUrls.length >= 2 && epUrls.every((u) => u.includes("/m3u8?u=") && u.includes("&sig=")), JSON.stringify(epUrls));
+check("detail play_url rewritten to signed /m3u8", epUrls.length >= 2 && epUrls.every((u) => u.includes("/m3u8/play.m3u8?u=") && u.includes("&sig=")), JSON.stringify(epUrls));
 const cleaned = await req("GET", epUrls[0].replace(BASE, ""));
 check("m3u8 ad group removed, main kept", cleaned.status === 200 && !cleaned.text.includes("/ads/") && cleaned.text.includes("seg0.ts") && cleaned.text.includes("seg19.ts") && cleaned.headers.get("x-ad-segments-removed") === "2", cleaned.status + " removed=" + cleaned.headers.get("x-ad-segments-removed"));
 const master = await req("GET", epUrls[1].replace(BASE, ""));
-check("m3u8 master variant rewritten to signed endpoint", master.status === 200 && master.text.includes("/m3u8?u=") && !master.text.includes("2000k/hls/index.m3u8\n"), master.text.slice(0, 200));
+check("m3u8 master variant rewritten to signed endpoint", master.status === 200 && master.text.includes("/m3u8/play.m3u8?u=") && !master.text.includes("2000k/hls/index.m3u8\n"), master.text.slice(0, 200));
 const unsigned = await req("GET", "/m3u8?u=" + Buffer.from("http://127.0.0.1:8788/video101-1.m3u8").toString("base64url") + "&exp=9999999999&sig=deadbeef");
 check("m3u8 unsigned -> 401", unsigned.status === 401, "got " + unsigned.status);
 const detailDead = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(std.id + ":105")));
