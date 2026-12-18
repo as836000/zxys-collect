@@ -26,7 +26,7 @@ function makeItem(id, extra = {}) {
     vod_director: "测试导演",
     vod_content: "这是一条本地测试用的虚构简介，不对应任何真实影片。",
     vod_play_from: "测试线路",
-    vod_play_url: "第1集$https://example.com/video" + id + "-1.m3u8#第2集$https://example.com/video" + id + "-2.m3u8",
+    vod_play_url: "第1集$http://127.0.0.1:8788/video" + id + "-1.m3u8#第2集$http://127.0.0.1:8788/video" + id + "-2.m3u8",
     vod_down_from: "",
     vod_down_url: "",
     vod_time: "2026-12-01 10:00:00",
@@ -38,10 +38,10 @@ function makeItem(id, extra = {}) {
 const PAGES = {
   1: [makeItem(101), makeItem(102)],
   2: [makeItem(103), makeItem(101, { vod_remarks: "更新HD", vod_time: "2026-12-17 09:00:00" })],
-  3: [makeItem(104), makeItem(105)],
+  3: [makeItem(104), makeItem(105, { vod_play_url: "第1集$http://127.0.0.1:8788/dead105.m3u8" })],
 };
 const PAGECOUNT = 3;
-const ALL = [makeItem(101), makeItem(102), makeItem(103), makeItem(104), makeItem(105)];
+const ALL = [makeItem(101), makeItem(102), makeItem(103), makeItem(104), makeItem(105, { vod_play_url: "第1集$http://127.0.0.1:8788/dead105.m3u8" })];
 // 只在上游、同步分页采不到的条目（测搜索透传/详情兜底/成人过滤）
 const EXTRA = [
   makeItem(201, { vod_name: "上游独有剧", vod_sub: "同步采不到" }),
@@ -60,6 +60,8 @@ const server = http.createServer((req, res) => {
   const u = new URL(req.url, "http://127.0.0.1:8788");
   console.log("MOCK_REQ " + u.pathname + u.search);
   const path = u.pathname.toLowerCase();
+  if (path.startsWith("/video")) { res.writeHead(206, { "Content-Type": "application/vnd.apple.mpegurl" }); return res.end("#EXTM3U"); }
+  if (path.startsWith("/dead")) { res.writeHead(404); return res.end("gone"); }
   const isProvide =
     path.includes("/api.php/provide/vod") ||
     path.includes("xinlangapi.php/provide/vod") ||

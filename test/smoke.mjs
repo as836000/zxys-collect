@@ -187,6 +187,9 @@ const front = await req("GET", "/", { cookie: sessionCookie });
 check("front page markers (亮色版)", front.status === 200 && front.text.includes('id="grid"') && front.text.includes('id="kw"') && front.text.includes("noindex"), "got " + front.status);
 const adminPage = await req("GET", "/admin", { cookie: sessionCookie });
 check("admin page markers (订阅+CSV+改口令)", adminPage.status === 200 && adminPage.text.includes('id="importCsv"') && adminPage.text.includes('id="csvText"') && adminPage.text.includes('id="subRotate"') && adminPage.text.includes('id="rightsConfirm"') && adminPage.text.includes('id="newPw"') && adminPage.text.includes('id="savePw"'), "got " + adminPage.status);
+check("class big categories with counts", (cls.data.class || []).every((c) => ["电视剧","电影","动漫","综艺","短剧","AI漫剧","电影解说","体育","纪录片","其他"].includes(c.type_name) && c.type_count > 0), JSON.stringify(cls.data.class));
+const byCat = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&t=" + encodeURIComponent("电视剧")));
+check("t=电视剧 filters big category", byCat.data.total > 0 && (byCat.data.list || []).every((x) => x.type_name === "电视剧"), JSON.stringify(byCat.data).slice(0, 300));
 const robots = await req("GET", "/robots.txt");
 check("robots disallow", robots.status === 200 && robots.text.includes("Disallow: /"), robots.text.slice(0, 60));
 
@@ -254,9 +257,9 @@ check("web unmatched visible in search as web:<id>",
   (searchWebOnly.data.list || []).some((x) => x.vod_id === "web:" + webOnly.id && x.vod_name === "网页独有剧"),
   JSON.stringify(searchWebOnly.data).slice(0, 300));
 const homeList = await req("GET", cmsPath("/api.php/provide/vod/?ac=list&pg=1&limit=50"));
-check("home list carries web cards deduped",
-  (homeList.data.list || []).some((x) => x.vod_id === "web:" + webOnly.id)
-  && (homeList.data.list || []).filter((x) => x.vod_name === "网页测试片").length === 1
+check("home list only playable (unmatched web card excluded, matched enriched deduped)",
+  !(homeList.data.list || []).some((x) => x.vod_id === "web:" + webOnly.id)
+  && (homeList.data.list || []).filter((x) => x.vod_name === "网页测试片").length === 0
   && !(homeList.data.list || []).some((x) => String(x.vod_id).startsWith("web:") && x.vod_name === "测试片目101"),
   JSON.stringify((homeList.data.list || []).map((x) => x.vod_id + ":" + x.vod_name)).slice(0, 400));
 const detailWeb = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent("web:" + webOnly.id)));
@@ -279,6 +282,16 @@ for (let i = 0; i < 20; i++) {
   if (r.status === 200 && r.data.code === 1) perfOk++;
 }
 check("perf 20 consecutive cms requests all 200", perfOk === 20, "ok=" + perfOk + "/20");
+// 播放源检测：404 连续2次标 dead，首页过滤、搜索保留并标注可能失效；可达条目不受影响
+const chk1 = await req("POST", "/api/admin/check-plays", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: 30 }) });
+check("play check round1 checked>0 dead>=1", chk1.status === 200 && chk1.data.checked > 0 && chk1.data.dead >= 1, JSON.stringify(chk1.data));
+const chk2 = await req("POST", "/api/admin/check-plays", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: 30 }) });
+check("play check round2 newly_dead>=1", chk2.status === 200 && chk2.data.newly_dead >= 1, JSON.stringify(chk2.data));
+const homeAfterDead = await req("GET", cmsPath("/api.php/provide/vod/?ac=list&pg=1&limit=21"));
+check("home excludes dead item 105", !(homeAfterDead.data.list || []).some((x) => x.vod_name === "测试片目105"), JSON.stringify((homeAfterDead.data.list || []).map((x) => x.vod_name)));
+const searchDead = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测试片目105")));
+const deadHit = (searchDead.data.list || []).find((x) => x.vod_name === "测试片目105");
+check("search keeps dead item annotated", !!deadHit && (deadHit.vod_remarks || "").includes("可能失效"), JSON.stringify(searchDead.data.list));
 const webDel = await req("DELETE", "/api/admin/web-sources/" + webSid, { auth: "bearer" });
 const webAfterDel = await req("GET", "/api/admin/web-items", { auth: "bearer" });
 check("web delete cleans items", webDel.status === 200 && (webAfterDel.data.items || []).length === 0, JSON.stringify(webAfterDel.data).slice(0, 120));

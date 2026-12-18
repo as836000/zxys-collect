@@ -252,13 +252,30 @@ async function cmsAuth(env, req, url) {
 
 // ---------- 输出：与壳的 MacCMS 契约对齐（核对对象 VodClient.kt @9aedcfe，见 README 对照表）----------
 function compositeId(row) { return row.source_id + ":" + row.source_vod_id; }
+// 分类归一：30+ 种 type_name -> 大类（按 2026-12-18 线上实际分布定），子类型保留在 vod_sub
+const CATEGORY_ORDER = ["电视剧", "电影", "动漫", "综艺", "短剧", "AI漫剧", "电影解说", "体育", "纪录片", "其他"];
+function categoryOf(typeName) {
+  const t = str(typeName);
+  if (/成人|伦理|三级|色情|情色/.test(t)) return "其他"; // 硬排除在入库层，这里绝不映射进大类展示
+  if (/AI漫剧/i.test(t)) return "AI漫剧";
+  if (/短剧/.test(t)) return "短剧";
+  if (/解说/.test(t)) return "电影解说";
+  if (["足球", "篮球", "网球"].includes(t) || /体育/.test(t)) return "体育";
+  if (/综艺/.test(t)) return "综艺";
+  if (/动漫|动画/.test(t)) return "动漫";
+  if (/记录|纪录/.test(t)) return "纪录片";
+  if (/预告/.test(t)) return "其他";
+  if (/片$|电影/.test(t)) return "电影";
+  if (/剧/.test(t)) return "电视剧";
+  return "其他";
+}
 function toVod(row, detail) {
   const out = {
     vod_id: compositeId(row),
     vod_name: row.title || "",
-    vod_sub: row.sub_title || "",
-    type_id: row.type_id || row.type_name || "",
-    type_name: row.type_name || row.type_id || "",
+    vod_sub: [row.sub_title, row.type_name && row.type_name !== (row.category || categoryOf(row.type_name)) ? row.type_name : ""].filter(Boolean).join(" · "),
+    type_id: row.category || categoryOf(row.type_name),
+    type_name: row.category || categoryOf(row.type_name),
     vod_pic: row.pic || "",
     vod_remarks: row.remarks || "",
     vod_year: row.year || "",
@@ -266,6 +283,7 @@ function toVod(row, detail) {
     vod_lang: row.lang || "",
     vod_time: row.source_time || "",
   };
+  if (row.check_status === "dead") out.vod_remarks = (out.vod_remarks ? out.vod_remarks + " · " : "") + "可能失效";
   if (detail) {
     out.vod_actor = row.actor || "";
     out.vod_director = row.director || "";
@@ -279,8 +297,8 @@ function toVod(row, detail) {
 }
 // 性能：列表/合并只查窄列，绝不 SELECT * 拉 raw_json/content/play_url 大字段（2026-12-18 线上 D1 过载 500 根因）
 const CMS_MAX_LIMIT = 30;
-const ITEM_LIST_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,year,area,lang,pic,remarks,actor,director,source_time,(play_url<>'') AS has_play";
-const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time";
+const ITEM_LIST_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,actor,director,source_time,(play_url<>'') AS has_play,check_status";
+const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time";
 const WEB_COLS = "id,source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,collected_at,updated_at,matched_source_id,matched_vod_id,matched_at";
 // ---------- 网页资料合并进 App 输出 ----------
 // 匹配：规范化片名（去空格/标点）相等 + 季数兼容（一方没写季数可配，第一季≠第二季）+ 年份兼容（都有则须相等）。
@@ -490,7 +508,7 @@ function enrichRowWithWeb(row, webCandidates) {
   hits.sort((a, b) => imageScore(b.image_url) - imageScore(a.image_url));
   return mergeWebIntoRow(row, hits[0]);
 }
-function buildWhere(sp, excludeIds) {
+function buildWhere(sp, excludeIds, playableOnly) {
   const conds = ["type_name NOT LIKE '%成人%' AND type_name NOT LIKE '%伦理%' AND type_name NOT LIKE '%三级%' AND type_name NOT LIKE '%色情%' AND type_name NOT LIKE '%情色%' AND title NOT LIKE '%成人%' AND title NOT LIKE '%伦理%' AND title NOT LIKE '%三级%' AND title NOT LIKE '%色情%' AND title NOT LIKE '%情色%'"], binds = [];
   const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   if (wd) {
@@ -499,7 +517,10 @@ function buildWhere(sp, excludeIds) {
     binds.push(like, like, like, like);
   }
   const t = (sp.get("t") || sp.get("type") || "").trim();
-  if (t) { conds.push("(type_id = ? OR type_name = ?)"); binds.push(t, t); }
+  if (t) {
+    if (CATEGORY_ORDER.includes(t)) { conds.push("category = ?"); binds.push(t); }
+    else { conds.push("(type_id = ? OR type_name = ?)"); binds.push(t, t); }
+  }
   const year = (sp.get("year") || "").trim();
   if (year) { conds.push("year = ?"); binds.push(year); }
   const area = (sp.get("area") || "").trim();
@@ -508,6 +529,8 @@ function buildWhere(sp, excludeIds) {
   if (lang) { conds.push("lang = ?"); binds.push(lang); }
   const sid = clampInt(sp.get("source_id") || sp.get("source"), 0, 0, 2147483647);
   if (sid > 0) { conds.push("source_id = ?"); binds.push(sid); }
+  // 首页/浏览只出能播的：有播放地址且未标 dead（搜索保留全部并标注可能失效）
+  if (playableOnly) conds.push("play_url <> '' AND COALESCE(check_status,'') <> 'dead'");
   if (excludeIds && excludeIds.length) {
     conds.push("id NOT IN (" + excludeIds.map(() => "?").join(",") + ")");
     binds.push(...excludeIds);
@@ -519,7 +542,7 @@ async function queryList(env, sp, opts = {}) {
   requireDb(env);
   const limit = clampInt(sp.get("limit"), 20, 1, CMS_MAX_LIMIT);
   const page = clampInt(sp.get("pg") || sp.get("page"), 1, 1, 100000);
-  const { where, binds } = buildWhere(sp, opts.excludeIds);
+  const { where, binds } = buildWhere(sp, opts.excludeIds, opts.playableOnly);
   const qLimit = opts.limit !== undefined ? opts.limit : limit;
   const qOffset = opts.offset !== undefined ? opts.offset : (page - 1) * limit;
   const rowsRes = await env.DB.prepare(
@@ -567,7 +590,7 @@ async function queryMergedListFresh(env, sp) {
   const yearFilter = (sp.get("year") || "").trim();
   try {
     if (hasFilter) {
-      const q = await queryList(env, sp);
+      const q = await queryList(env, sp, { playableOnly: !wd });
       const cands = await queryWebForRows(env, q.rows);
       return { page, pagecount: q.pagecount, limit, total: q.total, list: q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false)) };
     }
@@ -581,6 +604,8 @@ async function queryMergedListFresh(env, sp) {
       const key = p.base + "|" + p.season;
       if (!p.base || seenWeb.has(key)) continue;
       const matched = matchMap.get(w.id) || null;
+      // 首页（无关键词）网页卡必须已匹配到能播条目；未匹配/暂无播放源只在搜索里出
+      if (!wd && (!matched || !matched.has_play || matched.check_status === "dead")) { seenWeb.add(key); continue; }
       if (matched) {
         if (seenItem.has(matched.id)) { seenWeb.add(key); continue; }
         seenItem.add(matched.id);
@@ -593,6 +618,7 @@ async function queryMergedListFresh(env, sp) {
     }
     const f = front.length;
     const q = await queryList(env, sp, {
+      playableOnly: !wd,
       excludeIds: frontItemIds,
       limit: page === 1 ? Math.max(0, limit - f) : limit,
       offset: page === 1 ? 0 : (limit - f) + (page - 2) * limit,
@@ -615,17 +641,11 @@ async function queryClasses(env) {
   requireDb(env);
   if (classesCache.cls && Date.now() - classesCache.at < 300000) return classesCache.cls;
   const res = await env.DB.prepare(
-    "SELECT DISTINCT type_id, type_name FROM items WHERE (type_name <> '' OR type_id <> '') AND type_name NOT LIKE '%成人%' AND type_name NOT LIKE '%伦理%' AND type_name NOT LIKE '%三级%' AND type_name NOT LIKE '%色情%' AND type_name NOT LIKE '%情色%' ORDER BY type_name, type_id"
+    "SELECT category, COUNT(*) AS c FROM items WHERE category <> '' AND play_url <> '' AND COALESCE(check_status,'') <> 'dead' GROUP BY category"
   ).all();
-  const seen = new Set(), cls = [];
-  for (const r of res.results || []) {
-    const name = r.type_name || r.type_id || "";
-    const id = r.type_id || r.type_name || "";
-    const key = id + "|" + name;
-    if (!name || seen.has(key)) continue;
-    seen.add(key);
-    cls.push({ type_id: id, type_name: name, type_pid: 0 });
-  }
+  const counts = new Map((res.results || []).map((r) => [r.category, r.c]));
+  const cls = CATEGORY_ORDER.filter((c) => counts.get(c) > 0)
+    .map((c) => ({ type_id: c, type_name: c, type_pid: 0, type_count: counts.get(c) }));
   classesCache = { at: Date.now(), cls };
   return cls;
 }
@@ -761,6 +781,7 @@ function normalizeItem(raw) {
     sub_title: str(pick(raw, ["vod_sub", "sub", "subtitle"])),
     type_id: typeId,
     type_name: typeName || typeId,
+    category: categoryOf(typeName || typeId),
     year: str(pick(raw, ["vod_year", "year"])),
     area: str(pick(raw, ["vod_area", "area"])),
     lang: str(pick(raw, ["vod_lang", "lang", "language"])),
@@ -802,22 +823,22 @@ function buildUpstreamUrl(source, page) {
   return u.toString();
 }
 const UPSERT_SQL =
-  "INSERT INTO items (source_id, source_vod_id, title, sub_title, type_id, type_name, year, area, lang, pic, remarks, content, actor, director, play_from, play_url, down_from, down_url, source_time, raw_json) " +
-  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+  "INSERT INTO items (source_id, source_vod_id, title, sub_title, type_id, type_name, category, year, area, lang, pic, remarks, content, actor, director, play_from, play_url, down_from, down_url, source_time, raw_json) " +
+  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
   "ON CONFLICT(source_id, source_vod_id) DO UPDATE SET " +
-  "title=excluded.title, sub_title=excluded.sub_title, type_id=excluded.type_id, type_name=excluded.type_name, " +
+  "title=excluded.title, sub_title=excluded.sub_title, type_id=excluded.type_id, type_name=excluded.type_name, category=excluded.category, " +
   "year=excluded.year, area=excluded.area, lang=excluded.lang, pic=excluded.pic, remarks=excluded.remarks, " +
   "content=excluded.content, actor=excluded.actor, director=excluded.director, play_from=excluded.play_from, " +
   "play_url=excluded.play_url, down_from=excluded.down_from, down_url=excluded.down_url, " +
   "source_time=excluded.source_time, raw_json=excluded.raw_json, updated_at=datetime('now') " +
   // D1 省写：字段全没变就不写（Cron/现搜重复入库不烧写额度、不 churn updated_at）
-  "WHERE items.title IS NOT excluded.title OR items.sub_title IS NOT excluded.sub_title OR items.type_id IS NOT excluded.type_id OR items.type_name IS NOT excluded.type_name OR items.year IS NOT excluded.year OR items.area IS NOT excluded.area OR items.lang IS NOT excluded.lang OR items.pic IS NOT excluded.pic OR items.remarks IS NOT excluded.remarks OR items.content IS NOT excluded.content OR items.actor IS NOT excluded.actor OR items.director IS NOT excluded.director OR items.play_from IS NOT excluded.play_from OR items.play_url IS NOT excluded.play_url OR items.down_from IS NOT excluded.down_from OR items.down_url IS NOT excluded.down_url OR items.source_time IS NOT excluded.source_time";
+  "WHERE items.title IS NOT excluded.title OR items.sub_title IS NOT excluded.sub_title OR items.type_id IS NOT excluded.type_id OR items.type_name IS NOT excluded.type_name OR items.category IS NOT excluded.category OR items.year IS NOT excluded.year OR items.area IS NOT excluded.area OR items.lang IS NOT excluded.lang OR items.pic IS NOT excluded.pic OR items.remarks IS NOT excluded.remarks OR items.content IS NOT excluded.content OR items.actor IS NOT excluded.actor OR items.director IS NOT excluded.director OR items.play_from IS NOT excluded.play_from OR items.play_url IS NOT excluded.play_url OR items.down_from IS NOT excluded.down_from OR items.down_url IS NOT excluded.down_url OR items.source_time IS NOT excluded.source_time";
 async function upsertItems(env, sourceId, items) {
   let n = 0;
   for (let i = 0; i < items.length; i += 40) {
     const chunk = items.slice(i, i + 40);
     await env.DB.batch(chunk.map((it) =>
-      env.DB.prepare(UPSERT_SQL).bind(sourceId, it.source_vod_id, it.title, it.sub_title, it.type_id, it.type_name, it.year, it.area, it.lang, it.pic, it.remarks, it.content, it.actor, it.director, it.play_from, it.play_url, it.down_from, it.down_url, it.source_time, it.raw_json)
+      env.DB.prepare(UPSERT_SQL).bind(sourceId, it.source_vod_id, it.title, it.sub_title, it.type_id, it.type_name, it.category || categoryOf(it.type_name), it.year, it.area, it.lang, it.pic, it.remarks, it.content, it.actor, it.director, it.play_from, it.play_url, it.down_from, it.down_url, it.source_time, it.raw_json)
     ));
     n += chunk.length;
   }
@@ -1049,6 +1070,78 @@ async function syncCronBatch(env) {
   return results;
 }
 
+
+// ---------- 播放源检测：Cron 分批抽查首条线路，明确失效连续2次标 dead ----------
+// 节奏：每轮(30分钟)最多30条（嫌疑/已dead优先复查10 + 最久没查20），日约1440次检测、
+// D1 写约1440行/天（只更新检测字段），4000条库约3天轮一遍。误杀防护：超时/403/405/5xx
+// 一律不算死（防盗链认 UA/Referer），只有 404/410/域名解析失败记失败，连续2次才 dead。
+const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
+function firstPlayUrl(playUrl) {
+  const m = str(playUrl).match(/https?:\/\/[^\s$#]+/i);
+  return m ? m[0] : "";
+}
+async function probePlayUrl(url, env) {
+  if (validateUpstreamUrl(url, env)) return "unknown";
+  let current = url;
+  for (let hop = 0; hop <= 3; hop++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6000);
+    let res;
+    try {
+      res = await fetch(current, {
+        method: "GET", redirect: "manual", signal: ctrl.signal,
+        headers: { "User-Agent": BROWSER_UA, "Range": "bytes=0-0", "Referer": new URL(current).origin + "/" },
+      });
+    } catch (e) {
+      const msg = String(e && e.message || e);
+      return /dns|resolve|enotfound|getaddrinfo|name_not_resolved/i.test(msg) ? "dead" : "unknown";
+    } finally { clearTimeout(timer); }
+    try { if (res.body) await res.body.cancel(); } catch {}
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("Location");
+      if (!loc) return "unknown";
+      try { current = new URL(loc, current).toString(); } catch { return "unknown"; }
+      if (validateUpstreamUrl(current, env)) return "unknown";
+      continue;
+    }
+    if (res.status === 404 || res.status === 410) return "dead";
+    if (res.status >= 200 && res.status < 300) return "ok";
+    return "unknown"; // 403/405/429/5xx 等不算死
+  }
+  return "unknown";
+}
+async function runPlayChecks(env, limit) {
+  const cap = clampInt(limit, 30, 1, 60);
+  const suspectCap = Math.min(10, cap);
+  const cols = "id,play_url,check_status,check_fails";
+  const suspect = await env.DB.prepare(
+    "SELECT " + cols + " FROM items WHERE play_url<>'' AND (check_fails>0 OR check_status='dead') ORDER BY COALESCE(checked_at,'1970-01-01') ASC LIMIT ?"
+  ).bind(suspectCap).all();
+  const seen = new Set((suspect.results || []).map((r) => r.id));
+  const rest = await env.DB.prepare(
+    "SELECT " + cols + " FROM items WHERE play_url<>'' ORDER BY COALESCE(checked_at,'1970-01-01') ASC, updated_at DESC LIMIT ?"
+  ).bind(cap).all();
+  const rows = [...(suspect.results || []), ...(rest.results || []).filter((r) => !seen.has(r.id))].slice(0, cap);
+  let ok = 0, dead = 0, unknown = 0, newlyDead = 0;
+  for (let i = 0; i < rows.length; i += 5) {
+    await Promise.all(rows.slice(i, i + 5).map(async (row) => {
+      const url = firstPlayUrl(row.play_url);
+      const verdict = url ? await probePlayUrl(url, env) : "unknown";
+      let fails = Number(row.check_fails) || 0;
+      let status = row.check_status || "";
+      if (verdict === "ok") { ok++; fails = 0; status = ""; }
+      else if (verdict === "dead") { dead++; fails += 1; if (fails >= 2 && status !== "dead") { status = "dead"; newlyDead++; } }
+      else unknown++;
+      try {
+        await env.DB.prepare("UPDATE items SET check_status=?, check_fails=?, checked_at=datetime('now') WHERE id=?")
+          .bind(status, fails, row.id).run();
+      } catch {}
+    }));
+  }
+  if (newlyDead) mergedListCache.clear();
+  return { checked: rows.length, ok, dead, unknown, newly_dead: newlyDead };
+}
+
 // ---------- 管理 API ----------
 function validSourceInput(body, partial, env) {
   const out = {};
@@ -1233,6 +1326,10 @@ async function handleAdmin(env, req, url, ctx) {
   const method = req.method.toUpperCase();
 
 
+  if (path === "/api/admin/check-plays" && method === "POST") {
+    const b = await readJsonBody(req);
+    return json(await runPlayChecks(env, b.limit));
+  }
   if (path === "/api/admin/web-sources" && method === "GET") {
     const r = await env.DB.prepare('SELECT * FROM web_sources ORDER BY id DESC').all(); return json({ sources: r.results || [] });
   }
@@ -2169,6 +2266,7 @@ export default {
         requireDb(env);
         await syncCronBatch(env);
         await runWebMaintenance(env);
+        await runPlayChecks(env, 30);
       } catch (e) {
         console.error("zxys-collect scheduled sync failed", e && e.message ? e.message : e);
       }
