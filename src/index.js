@@ -1090,7 +1090,8 @@ async function runWebTask(env, taskId) {
       const page = await fetchPublicHtml(searchUrl, env); const finalSearchHost = new URL(page.finalUrl).hostname;
       if (finalSearchHost !== sourceHost && !finalSearchHost.endsWith('.' + sourceHost)) throw new Error('搜索页重定向到了采集源域名之外');
       const links = [...page.html.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
-      urls = links.map(m => { try { return new URL(decodeHtml(m[1]), page.finalUrl).toString(); } catch { return ''; } }).filter(x => x && new URL(x).hostname === new URL(source.base_url).hostname && /(?:\.(?:html?|shtml)(?:[?#]|$)|\/v_|\/x\/cover\/|\/v\/)/i.test(x)).slice(0, 30);
+      // 详情链接识别：原有 .html/.shtml、/v_、/x/cover/、/v/，另认 TMDB 式 /(tv|movie)/<纯数字>(-slug)?(?query|#hash|结尾)（/person/<数字>、/tv/<数字>/season/1 子页不认）；同域名限制保留。先保序去重再截 30，避免海报+标题重复链接占名额。
+      urls = [...new Set(links.map(m => { try { return new URL(decodeHtml(m[1]), page.finalUrl).toString(); } catch { return ''; } }).filter(x => x && new URL(x).hostname === new URL(source.base_url).hostname && /(?:\.(?:html?|shtml)(?:[?#]|$)|\/v_|\/x\/cover\/|\/v\/|\/(?:tv|movie)\/\d+(?:-[^/?#]+)?(?:[?#]|$))/i.test(x)))].slice(0, 30);
       if (!urls.length) throw new Error('搜索页没有识别到详情页链接；可改用批量网址导入');
     }
     // 单次执行最多采 20 个网址（Worker 子请求预算），剩余自动排成新任务由 Cron 继续，避免 100 条一口气打爆。
@@ -1651,6 +1652,8 @@ input,select,textarea{background:rgba(255,255,255,.85);color:#1d2440;border:1px 
 textarea{width:100%}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
 .err{color:#b02a3f;font-size:13px;min-height:18px}.ok{color:#137a4a;font-size:13px}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:999;max-width:min(92vw,560px);padding:12px 18px;border-radius:14px;background:#b02a3f;color:#fff;font-size:14px;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.28);display:none;text-align:center}
+#toast.ok{background:#137a4a}
 .src{margin-top:10px;border-radius:18px;padding:14px 16px;background:rgba(255,255,255,.78);border:1px solid rgba(255,255,255,.95);box-shadow:0 8px 22px rgba(84,102,190,.11)}
 .src .nm{font-size:16px;font-weight:700}
 .kind{padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#e6ecff;color:#3d4b8f;margin-left:8px}
@@ -1672,6 +1675,7 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <div class="wrap">
 <div class="top"><h1><span>${SITE_NAME}</span> · 管理</h1><a class="btn" href="/" style="text-decoration:none;display:inline-flex;align-items:center">看目录</a><button class="btn" id="logoutBtn" type="button">退出登录</button></div>
 <p class="err" id="globalErr"></p>
+<div id="toast" role="status"></div>
 <div class="stats">
 <div class="stat"><div class="k">目录条目</div><div class="v" id="stItems">—</div><div class="s">已入库去重</div></div>
 <div class="stat"><div class="k">采集源</div><div class="v" id="stSources">—</div><div class="s" id="stEnabled">—</div></div>
@@ -1759,7 +1763,16 @@ https://www.example.com/movie/456.html"></textarea>
 <p class="foot">仅个人使用 · 页面不公开收录（noindex/no-follow）<br>本站只存目录元数据，不存、不转发视频文件。</p>
 </div>
 <script>
-function showErr(m){ document.getElementById('globalErr').textContent=m||''; }
+var toastTimer=null;
+function showToast(m, ok){
+  var t=document.getElementById('toast'); if(!t) return;
+  if(!m){ t.style.display='none'; return; }
+  t.textContent=m; t.className=ok?'ok':''; t.style.display='block';
+  if(toastTimer) clearTimeout(toastTimer);
+  toastTimer=setTimeout(function(){ t.style.display='none'; }, ok?4000:7000);
+}
+function showErr(m){ document.getElementById('globalErr').textContent=m||''; showToast(m||'', false); }
+function showOk(m){ document.getElementById('globalErr').textContent=''; showToast(m||'', true); }
 function api(path, opts){
   opts=opts||{}; opts.headers=opts.headers||{};
   var isJson=opts.body&&opts.headers['Content-Type']==='application/json';
@@ -1921,10 +1934,10 @@ function loadWebItems(){
 }
 document.getElementById('addWebSource').addEventListener('click',function(){
   var body={name:document.getElementById('webName').value.trim(),base_url:document.getElementById('webBase').value.trim(),site_key:document.getElementById('webKey').value,search_url_template:document.getElementById('webSearchTemplate').value.trim(),rights_confirmed:document.getElementById('webRights').checked};
-  webApi('/api/admin/web-sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(){document.getElementById('webName').value='';document.getElementById('webBase').value='';document.getElementById('webSearchTemplate').value='';document.getElementById('webRights').checked=false;loadWebSources();}).catch(function(e){showErr(e.message);});
+  webApi('/api/admin/web-sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(d){showOk('网页采集源已添加：'+((d.source&&d.source.name)||body.name));document.getElementById('webName').value='';document.getElementById('webBase').value='';document.getElementById('webSearchTemplate').value='';document.getElementById('webRights').checked=false;loadWebSources();}).catch(function(e){showErr(e.message);});
 });
-document.getElementById('startWebImport').addEventListener('click',function(){ var urls=document.getElementById('webUrls').value.split(/\\r?\\n/).map(function(x){return x.trim();}).filter(Boolean); var sid=Number(document.getElementById('webSourceSelect').value); if(!sid||!urls.length){showErr('先选择网页采集源，并粘贴详情页网址');return;} webApi('/api/admin/web-import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,urls:urls})}).then(function(d){document.getElementById('webResult').textContent='任务已创建：#'+d.task_id+'。采集完成后点击刷新网页库。';}).catch(function(e){showErr(e.message);}); });
-document.getElementById('startWebSearch').addEventListener('click',function(){ var sid=Number(document.getElementById('webSourceSelect').value), keyword=document.getElementById('webKeyword').value.trim(); if(!sid||!keyword){showErr('先选择来源并输入关键词');return;} webApi('/api/admin/web-search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,keyword:keyword})}).then(function(d){document.getElementById('webResult').textContent='搜索采集任务已创建：#'+d.task_id+'。完成后刷新网页库。';}).catch(function(e){showErr(e.message);}); });
+document.getElementById('startWebImport').addEventListener('click',function(){ var urls=document.getElementById('webUrls').value.split(/\\r?\\n/).map(function(x){return x.trim();}).filter(Boolean); var sid=Number(document.getElementById('webSourceSelect').value); if(!sid||!urls.length){showErr('先选择网页采集源，并粘贴详情页网址');return;} webApi('/api/admin/web-import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,urls:urls})}).then(function(d){document.getElementById('webResult').textContent='任务已创建：#'+d.task_id+'。采集完成后点击刷新网页库。';showOk('批量采集任务已创建：#'+d.task_id);}).catch(function(e){showErr(e.message);}); });
+document.getElementById('startWebSearch').addEventListener('click',function(){ var sid=Number(document.getElementById('webSourceSelect').value), keyword=document.getElementById('webKeyword').value.trim(); if(!sid||!keyword){showErr('先选择来源并输入关键词');return;} webApi('/api/admin/web-search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,keyword:keyword})}).then(function(d){document.getElementById('webResult').textContent='搜索采集任务已创建：#'+d.task_id+'。完成后刷新网页库。';showOk('搜索采集任务已创建：#'+d.task_id);}).catch(function(e){showErr(e.message);}); });
 function loadWebTasks(){ Promise.all([webApi('/api/admin/web-tasks?limit=10'),webApi('/api/admin/web-logs?limit=10')]).then(function(a){ var lines=(a[0].tasks||[]).map(function(t){return '任务#'+t.id+' '+t.task_type+' '+t.status+(t.error?' · '+t.error:'');}); var logs=(a[1].logs||[]).map(function(l){return l.status+' '+(l.title||l.url||'')+(l.message?' · '+l.message:'');}); document.getElementById('webTasks').textContent=(lines.concat(logs).join('\n')||'暂无任务'); }).catch(function(e){showErr(e.message);}); }
 document.getElementById('reloadWeb').addEventListener('click',function(){loadWebSources();loadWebItems();loadWebTasks();});
 loadWebSources(); loadWebItems(); loadWebTasks();

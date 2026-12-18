@@ -222,8 +222,24 @@ let webItems = [];
 for (let i = 0; i < 30 && webItems.length < 4; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
 check("web import collected 4, adult page filtered", webItems.length === 4 && webItems.some((x) => x.title === "网页测试片"), JSON.stringify(webItems.map((x) => x.title)));
 await req("POST", "/api/admin/web-search", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: webSid, keyword: "测试" }) });
-for (let i = 0; i < 30 && webItems.length < 5; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
-check("web search collected detail2", webItems.length === 5, JSON.stringify(webItems.map((x) => x.canonical_url)));
+for (let i = 0; i < 30 && webItems.length < 7; i++) { await new Promise((r) => setTimeout(r, 500)); webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || []; }
+// 多等一会再复查：person/season 若被误认也已采完，计数断言才作准（不是采到一半的 7）
+await new Promise((r) => setTimeout(r, 2000));
+webItems = (await req("GET", "/api/admin/web-items", { auth: "bearer" })).data.items || [];
+check("web search collected detail2 + TMDB tv/movie only (7)", webItems.length === 7 && webItems.some((x) => (x.canonical_url || "").includes("/web/detail2.html")), JSON.stringify(webItems.map((x) => x.canonical_url)));
+check("web search TMDB tv/movie titles collected",
+  webItems.some((x) => x.title === "TMDB测试剧" && (x.canonical_url || "").includes("/tv/225008"))
+  && webItems.some((x) => x.title === "TMDB测试电影" && (x.canonical_url || "").includes("/movie/12345-test-movie")),
+  JSON.stringify(webItems.map((x) => x.title + " " + x.canonical_url)));
+check("web search person/season not collected",
+  !webItems.some((x) => (x.canonical_url || "").includes("/person/") || (x.canonical_url || "").includes("/season/"))
+  && !webItems.some((x) => x.title === "TMDB人物不应采" || x.title === "TMDB季页不应采"),
+  JSON.stringify(webItems.map((x) => x.canonical_url)));
+const webLogs = (await req("GET", "/api/admin/web-logs?limit=100", { auth: "bearer" })).data.logs || [];
+check("web search duplicate tv link collected once (deduped)",
+  webLogs.filter((l) => l.status === "success" && (l.url || "").includes("/tv/225008") && !(l.url || "").includes("/season/")).length === 1
+  && webItems.filter((x) => (x.canonical_url || "").includes("/tv/225008")).length === 1,
+  JSON.stringify(webLogs.filter((l) => (l.url || "").includes("/tv/")).map((l) => l.status + " " + l.url)));
 
 // 网页资料合并进 App：匹配补大海报且不重复出卡 / 未匹配搜索可见 / 首页带网页卡 / 详情现搜补播放 / 找不到不崩 / 成人不进
 const webOnly = webItems.find((x) => x.title === "网页独有剧") || {};

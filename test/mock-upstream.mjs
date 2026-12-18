@@ -104,14 +104,18 @@ const server = http.createServer((req, res) => {
     return sendJson(res, { code: 0, msg: "nonstandard shape", data: [{ foo: "bar" }] });
   }
 
-  if (path.startsWith("/web/")) {
+  if (path.startsWith("/web/") || /^\/(?:tv|movie|person)\/\d+/.test(path)) {
     const html = (title, desc, img = "/poster.jpg", rating = "") => `<!doctype html><html><head><title>${title}</title><meta property="og:title" content="${title}"><meta property="og:description" content="${desc}"><meta property="og:image" content="${img}"><script type="application/ld+json">{"@type":"Movie","name":"${title}","datePublished":"2026-01-01","director":{"name":"测试导演"},"actor":[{"name":"测试演员"}]${rating ? `,"aggregateRating":{"ratingValue":"${rating}"}` : ""}}</script></head><body>${title}</body></html>`;
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    if (/^\/tv\/\d+\/season\//.test(path)) return res.end(html("TMDB季页不应采", "季子页不应被搜索采集识别。"));
+    if (path.startsWith("/person/")) return res.end(html("TMDB人物不应采", "人物页不应被搜索采集识别。"));
+    if (/^\/tv\/225008(?:-|$)/.test(path)) return res.end(html("TMDB测试剧", "TMDB式电视剧详情简介。", "https://example.com/tmdb-tv-800x1200.jpg", "8.1"));
+    if (/^\/movie\/12345(?:-|$)/.test(path)) return res.end(html("TMDB测试电影", "TMDB式电影详情简介。", "https://example.com/tmdb-movie-800x1200.jpg", "8.2"));
     if (path.includes("adult")) return res.end(html("成人测试页", "应被硬排除"));
     if (path.includes("/match.html")) return res.end(html("测试片目101", "网页补全的简介，比上游长很多很多，用来验证合并补全简介和大海报。", "https://example.com/big-poster-1200x1800.jpg", "8.8"));
     if (path.includes("/unmatched.html")) return res.end(html("网页独有剧", "带独有关键词的网页简介，本地还没采到这部剧。", "https://example.com/web-only-800x1200.jpg", "7.9"));
     if (path.includes("/nosource.html")) return res.end(html("找不到的剧XYZ", "上游也没有这部剧，详情应返回暂无播放源不崩。"));
-    if (path.includes("search")) return res.end(`<!doctype html><html><head><title>搜索</title></head><body><a href="/web/detail2.html">详情二</a></body></html>`);
+    if (path.includes("search")) return res.end(`<!doctype html><html><head><title>搜索</title></head><body><a href="/web/detail2.html">详情二</a><a href="/tv/225008?language=zh-CN">海报</a><a href="/tv/225008?language=zh-CN">TMDB测试剧</a><a href="/movie/12345-test-movie?language=zh-CN">TMDB测试电影</a><a href="/person/999?language=zh-CN">人物</a><a href="/tv/225008/season/1?language=zh-CN">第1季</a></body></html>`);
     return res.end(html("网页测试片", "虚构网页简介"));
   }
 
