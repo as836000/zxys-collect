@@ -60,7 +60,17 @@ const server = http.createServer((req, res) => {
   const u = new URL(req.url, "http://127.0.0.1:8788");
   console.log("MOCK_REQ " + u.pathname + u.search);
   const path = u.pathname.toLowerCase();
-  if (path.startsWith("/video")) { res.writeHead(206, { "Content-Type": "application/vnd.apple.mpegurl" }); return res.end("#EXTM3U"); }
+  if (path.startsWith("/video")) {
+    if (req.method === "HEAD") { res.writeHead(206, { "Content-Type": "application/vnd.apple.mpegurl" }); return res.end(); }
+    res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" });
+    if (path.includes("101-2")) return res.end("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n2000k/hls/index.m3u8\n");
+    if (path.includes("101-1")) {
+      const main = Array.from({length: 20}, (_, i) => "#EXTINF:4.0,\nseg" + i + ".ts").join("\n");
+      const ad = "#EXT-X-DISCONTINUITY\n#EXTINF:5.0,\nhttp://127.0.0.1:8788/ads/ad1.ts\n#EXTINF:5.0,\nhttp://127.0.0.1:8788/ads/ad2.ts\n#EXT-X-DISCONTINUITY\n";
+      return res.end("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n" + main.split("\n").slice(0, 20).join("\n") + "\n" + ad + main.split("\n").slice(20).join("\n") + "\n#EXT-X-ENDLIST\n");
+    }
+    return res.end("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXT-X-ENDLIST\n");
+  }
   if (path.startsWith("/dead")) { res.writeHead(404); return res.end("gone"); }
   const isProvide =
     path.includes("/api.php/provide/vod") ||

@@ -296,5 +296,21 @@ const webDel = await req("DELETE", "/api/admin/web-sources/" + webSid, { auth: "
 const webAfterDel = await req("GET", "/api/admin/web-items", { auth: "bearer" });
 check("web delete cleans items", webDel.status === 200 && (webAfterDel.data.items || []).length === 0, JSON.stringify(webAfterDel.data).slice(0, 120));
 
+// 服务端 m3u8 广告过滤：详情改写签名地址、清洗删广告组保正片、master 改写、无签名 401、失败 fail-open
+const detailAd = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(std.id + ":101")));
+const adVod = (detailAd.data.list || [])[0] || {};
+const epUrls = String(adVod.vod_play_url || "").split("#").map((e) => e.split("$")[1] || "");
+check("detail play_url rewritten to signed /m3u8", epUrls.length >= 2 && epUrls.every((u) => u.includes("/m3u8?u=") && u.includes("&sig=")), JSON.stringify(epUrls));
+const cleaned = await req("GET", epUrls[0].replace(BASE, ""));
+check("m3u8 ad group removed, main kept", cleaned.status === 200 && !cleaned.text.includes("/ads/") && cleaned.text.includes("seg0.ts") && cleaned.text.includes("seg19.ts") && cleaned.headers.get("x-ad-segments-removed") === "2", cleaned.status + " removed=" + cleaned.headers.get("x-ad-segments-removed"));
+const master = await req("GET", epUrls[1].replace(BASE, ""));
+check("m3u8 master variant rewritten to signed endpoint", master.status === 200 && master.text.includes("/m3u8?u=") && !master.text.includes("2000k/hls/index.m3u8\n"), master.text.slice(0, 200));
+const unsigned = await req("GET", "/m3u8?u=" + Buffer.from("http://127.0.0.1:8788/video101-1.m3u8").toString("base64url") + "&exp=9999999999&sig=deadbeef");
+check("m3u8 unsigned -> 401", unsigned.status === 401, "got " + unsigned.status);
+const detailDead = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(std.id + ":105")));
+const deadEp = String(((detailDead.data.list || [])[0] || {}).vod_play_url || "").split("$")[1] || "";
+const failOpen = await req("GET", deadEp.replace(BASE, ""));
+check("m3u8 upstream fail -> 302 original (fail-open)", failOpen.status === 302 && (failOpen.headers.get("location") || "").includes("dead105.m3u8"), failOpen.status + " " + failOpen.headers.get("location"));
+
 console.log("SMOKE_RESULT passed=" + passed + " failed=" + failed);
 process.exit(failed ? 1 : 0);

@@ -218,6 +218,7 @@ async function getSubRecord(env) {
   } catch { return null; }
 }
 async function setSubHash(env, hash) {
+  subHashCache = { at: Date.now(), value: hash };
   await env.DB.prepare(
     "INSERT INTO settings (key, value, updated_at) VALUES ('sub_token_hash', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')"
   ).bind(hash).run();
@@ -239,11 +240,18 @@ async function verifyLoginPassword(env, token) {
   if (rec && rec.value) return timingSafeEqual(await sha256hex(token), rec.value);
   return timingSafeEqual(token, String(env.ADMIN_TOKEN));
 }
+let subHashCache = { at: 0, value: null };
 async function cmsAuth(env, req, url) {
   if (await hasValidSession(env, req)) return { ok: true, via: "cookie" };
   const tk = (url.searchParams.get("tk") || url.searchParams.get("token") || "").trim();
   if (!tk) return { ok: false, status: 401, msg: "未授权：请在导入地址后带个人订阅令牌 ?tk=…（后台「我的订阅」里生成）" };
-  const rec = await getSubRecord(env);
+  // D1 省读：订阅令牌哈希 isolate 缓存 10 分钟（2026-12-18 D1 当日读额度被打满的教训）
+  let rec = null;
+  if (subHashCache.value && Date.now() - subHashCache.at < 600000) rec = { value: subHashCache.value };
+  else {
+    rec = await getSubRecord(env);
+    if (rec && rec.value) subHashCache = { at: Date.now(), value: rec.value };
+  }
   if (!rec || !rec.value) return { ok: false, status: 401, msg: "未授权：本站尚未生成订阅令牌，请先登录后台生成" };
   const h = await sha256hex(tk);
   if (!timingSafeEqual(h, rec.value)) return { ok: false, status: 401, msg: "未授权：订阅令牌不对（可能已被重置，去后台「我的订阅」复制新地址）" };
@@ -553,7 +561,7 @@ async function queryList(env, sp, opts = {}) {
   const countKey = where + "|" + binds.join(",");
   const cachedCount = countCache.get(countKey);
   try {
-    if (cachedCount && Date.now() - cachedCount.at < 60000) {
+    if (cachedCount && Date.now() - cachedCount.at < 300000) {
       total = cachedCount.total;
     } else {
       const totalRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items" + where).bind(...binds).first();
@@ -576,7 +584,7 @@ async function queryMergedList(env, sp) {
   // D1 省读：同一列表 45 秒内直接回 isolate 缓存（App 首页反复打开不重复扫库）
   const cacheKey = [...sp.entries()].filter(([k]) => k !== "tk" && k !== "token").sort().map(([k, v]) => k + "=" + v).join("&");
   const hitCache = mergedListCache.get(cacheKey);
-  if (hitCache && Date.now() - hitCache.at < 45000) return hitCache.value;
+  if (hitCache && Date.now() - hitCache.at < 300000) return hitCache.value;
   const value = await queryMergedListFresh(env, sp);
   if (mergedListCache.size > 60) mergedListCache.clear();
   mergedListCache.set(cacheKey, { at: Date.now(), value });
@@ -639,7 +647,7 @@ async function queryMergedListFresh(env, sp) {
 let classesCache = { at: 0, cls: null };
 async function queryClasses(env) {
   requireDb(env);
-  if (classesCache.cls && Date.now() - classesCache.at < 300000) return classesCache.cls;
+  if (classesCache.cls && Date.now() - classesCache.at < 900000) return classesCache.cls;
   const res = await env.DB.prepare(
     "SELECT category, COUNT(*) AS c FROM items WHERE category <> '' AND play_url <> '' AND COALESCE(check_status,'') <> 'dead' GROUP BY category"
   ).all();
@@ -649,11 +657,240 @@ async function queryClasses(env) {
   classesCache = { at: Date.now(), cls };
   return cls;
 }
+
+// ---------- 服务端 m3u8 广告段过滤（2026-12-18 Lin 选服务端过滤）----------
+// 实查如意/量子播放列表：正片段同域名同目录；广告 spliced 段以 EXT-X-DISCONTINUITY 分隔、
+// 多为少数派域名/目录的短组，或 URL 带明确广告命名。规则保守：只删证据明确的组，
+// 拿不准保留；拉取/解析失败 302 回原地址（fail-open，绝不播不了）。
+// 只过列表文本、不代理分片；签名 URL 校验不查 D1（省读额度、防滥用）。
+const M3U8_SIGN_TTL = 12 * 3600;
+function b64urlEncode(text) {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function b64urlDecode(s) {
+  const b64 = String(s).replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (String(s).length % 4)) % 4);
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+async function signedM3u8Url(env, origin, rawUrl) {
+  const exp = Math.floor(Date.now() / 1000) + M3U8_SIGN_TTL;
+  const u = b64urlEncode(rawUrl);
+  const sig = (await hmacHex(env.ADMIN_TOKEN, "m3u8." + u + "." + exp)).slice(0, 32);
+  return origin + "/m3u8?u=" + u + "&exp=" + exp + "&sig=" + sig;
+}
+async function rewriteVodPlayUrls(env, origin, vod) {
+  if (!vod || !vod.vod_play_url || !env.ADMIN_TOKEN) return vod;
+  const lines = String(vod.vod_play_url).split("$$$");
+  const outLines = [];
+  for (const line of lines) {
+    const eps = line.split("#");
+    const outEps = [];
+    for (const ep of eps) {
+      const i = ep.indexOf("$");
+      if (i < 0) { outEps.push(ep); continue; }
+      const name = ep.slice(0, i), raw = ep.slice(i + 1).trim();
+      let rewritten = raw;
+      try {
+        const u = new URL(raw);
+        if (/\.m3u8$/i.test(u.pathname) && !validateUpstreamUrl(raw, env)) {
+          rewritten = await signedM3u8Url(env, origin, raw);
+        }
+      } catch {}
+      outEps.push(name + "$" + rewritten);
+    }
+    outLines.push(outEps.join("#"));
+  }
+  vod.vod_play_url = outLines.join("$$$");
+  return vod;
+}
+const AD_URL_RE = /(^|[\/_.\-])(ads?|guanggao|advert|adserver|admedia)([\/_.\-]|$)/i;
+function segHostDir(absUrl) {
+  try {
+    const u = new URL(absUrl);
+    return u.hostname.toLowerCase() + "|" + u.pathname.split("/").slice(0, -1).join("/");
+  } catch { return ""; }
+}
+// 清洗 media playlist；返回 {text, removed, kept}，解析不了返回 null（调用方 fail-open）
+function cleanMediaPlaylist(text, baseUrl) {
+  const rawLines = String(text).split(/\r?\n/);
+  if (!rawLines.some((l) => l.trim() === "#EXTM3U")) return null;
+  const header = [], groups = [];
+  let cur = { tags: [], segs: [] }, seenSeg = false;
+  for (const rawLine of rawLines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line === "#EXT-X-DISCONTINUITY") {
+      if (cur.segs.length) { groups.push(cur); cur = { tags: [], segs: [] }; }
+      continue;
+    }
+    if (line === "#EXT-X-ENDLIST") continue;
+    if (!line.startsWith("#")) {
+      seenSeg = true;
+      let abs;
+      try { abs = new URL(line, baseUrl).toString(); } catch { return null; }
+      cur.segs.push({ url: abs, tags: cur.tags, dur: cur.dur || 0 });
+      cur.tags = []; cur.dur = 0;
+      continue;
+    }
+    if (line.startsWith("#EXTINF:")) {
+      const d = parseFloat(line.slice(8).split(",")[0]);
+      cur.dur = Number.isFinite(d) ? d : 0;
+      cur.tags.push(line);
+      continue;
+    }
+    if (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-MAP")) {
+      cur.tags.push(line.replace(/URI="([^"]+)"/, (m, uri) => {
+        try { return 'URI="' + new URL(uri, baseUrl).toString() + '"'; } catch { return m; }
+      }));
+      continue;
+    }
+    if (!seenSeg && !cur.segs.length && !cur.tags.length) { header.push(line); continue; }
+    if (!cur.segs.length && groups.length === 0 && !seenSeg) { header.push(line); continue; }
+    cur.tags.push(line);
+  }
+  if (cur.segs.length) groups.push(cur);
+  const allSegs = groups.flatMap((g) => g.segs);
+  if (!allSegs.length) return null;
+  const totalDur = allSegs.reduce((a, x) => a + x.dur, 0);
+  // 正片组 = 按时长计的多数派 host+dir
+  const byKey = new Map();
+  for (const seg of allSegs) {
+    const k = segHostDir(seg.url);
+    byKey.set(k, (byKey.get(k) || 0) + Math.max(seg.dur, 0.1));
+  }
+  let mainKey = "", mainDur = -1;
+  for (const [k, v] of byKey) if (v > mainDur) { mainDur = v; mainKey = k; }
+  let removed = 0, removedDur = 0;
+  const keptGroups = [];
+  for (const g of groups) {
+    const gDur = g.segs.reduce((a, x) => a + x.dur, 0);
+    const minority = g.segs.every((seg) => segHostDir(seg.url) !== mainKey);
+    const adNamed = g.segs.every((seg) => AD_URL_RE.test(new URL(seg.url).pathname));
+    const shortGroup = g.segs.length <= 15 && gDur <= 60;
+    const drop = groups.length > 1 && shortGroup && (minority || adNamed) &&
+      (removedDur + gDur) <= totalDur * 0.2;
+    if (drop) { removed += g.segs.length; removedDur += gDur; continue; }
+    // 组内个别明确广告命名段（无不连续分隔时也删，证据明确）
+    const keptSegs = g.segs.filter((seg) => {
+      if (AD_URL_RE.test(new URL(seg.url).pathname) && segHostDir(seg.url) !== mainKey) {
+        removed++; removedDur += seg.dur; return false;
+      }
+      return true;
+    });
+    if (keptSegs.length) keptGroups.push(keptSegs);
+  }
+  if (!keptGroups.length) return null;
+  const out = [...header];
+  keptGroups.forEach((segs, gi) => {
+    if (gi > 0) out.push("#EXT-X-DISCONTINUITY");
+    for (const seg of segs) { out.push(...seg.tags, seg.url); }
+  });
+  out.push("#EXT-X-ENDLIST");
+  return { text: out.join("\n") + "\n", removed, kept: allSegs.length - removed };
+}
+async function fetchPlaylistText(env, rawUrl) {
+  let current = rawUrl;
+  for (let hop = 0; hop <= 3; hop++) {
+    const bad = validateUpstreamUrl(current, env);
+    if (bad) throw new Error(bad);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    try {
+      const res = await fetch(current, {
+        redirect: "manual", signal: ctrl.signal,
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "Accept": "application/vnd.apple.mpegurl,application/x-mpegURL,*/*" },
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("Location");
+        if (!loc) throw new Error("redirect without location");
+        current = new URL(loc, current).toString();
+        continue;
+      }
+      if (!res.ok) throw new Error("upstream HTTP " + res.status);
+      const text = await res.text();
+      if (text.length > MAX_UPSTREAM_BYTES) throw new Error("playlist too large");
+      return { text, finalUrl: current };
+    } finally { clearTimeout(timer); }
+  }
+  throw new Error("too many redirects");
+}
+async function handleM3u8(env, req, url, ctx) {
+  const u = url.searchParams.get("u") || "";
+  const exp = parseInt(url.searchParams.get("exp") || "0", 10);
+  const sig = url.searchParams.get("sig") || "";
+  let rawUrl = "";
+  try { rawUrl = b64urlDecode(u); } catch {}
+  const failOpen = () => rawUrl && !validateUpstreamUrl(rawUrl, env)
+    ? new Response(null, { status: 302, headers: { Location: rawUrl, "Cache-Control": "no-store" } })
+    : json({ error: "bad m3u8 url" }, 400);
+  if (!rawUrl || !env.ADMIN_TOKEN) return failOpen();
+  const expect = (await hmacHex(env.ADMIN_TOKEN, "m3u8." + u + "." + exp)).slice(0, 32);
+  if (!timingSafeEqual(sig, expect) || exp < Math.floor(Date.now() / 1000)) {
+    if (!(await hasValidSession(env, req))) return json({ error: "unauthorized" }, 401);
+  }
+  if (validateUpstreamUrl(rawUrl, env)) return json({ error: "blocked url" }, 400);
+  // Cache API 缓存清洗结果 10 分钟（不写 D1）
+  const cacheKey = new Request(url.origin + "/m3u8-cache?u=" + u);
+  try {
+    const hit = await caches.default.match(cacheKey);
+    if (hit) return hit;
+  } catch {}
+  try {
+    const { text, finalUrl } = await fetchPlaylistText(env, rawUrl);
+    let outText = null, removed = 0;
+    if (/#EXT-X-STREAM-INF/.test(text)) {
+      // master：variant 与 EXT-X-MEDIA 的 URI 都改走清洗端点
+      const lines = [];
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith("#EXT-X-MEDIA") && /URI="/.test(line)) {
+          const m = line.match(/URI="([^"]+)"/);
+          let abs = m[1];
+          try { abs = new URL(m[1], finalUrl).toString(); } catch {}
+          lines.push(line.replace(/URI="[^"]+"/, 'URI="' + (await signedM3u8Url(env, url.origin, abs)) + '"'));
+        } else if (!line.startsWith("#")) {
+          let abs = line;
+          try { abs = new URL(line, finalUrl).toString(); } catch {}
+          lines.push(await signedM3u8Url(env, url.origin, abs));
+        } else lines.push(line);
+      }
+      outText = lines.join("\n") + "\n";
+    } else {
+      const cleaned = cleanMediaPlaylist(text, finalUrl);
+      if (!cleaned) return failOpen();
+      outText = cleaned.text; removed = cleaned.removed;
+    }
+    const res = new Response(outText, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+        "Cache-Control": "public, max-age=600",
+        "X-Ad-Segments-Removed": String(removed),
+        "Access-Control-Allow-Origin": "*",
+      },
+    });
+    try {
+      const put = caches.default.put(cacheKey, res.clone());
+      if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put;
+    } catch {}
+    return res;
+  } catch {
+    return failOpen();
+  }
+}
+
 async function handleCms(env, url) {
   const sp = url.searchParams;
   const ac = (sp.get("ac") || "videolist").toLowerCase();
   if (ac === "detail") {
     const vods = await resolveDetail(env, sp.get("ids") || sp.get("id") || "");
+    for (const vod of vods) await rewriteVodPlayUrls(env, url.origin, vod);
     if (!vods.length) return json({ code: 0, msg: "未找到", list: [] });
     return json({ code: 1, msg: "", list: vods });
   }
@@ -2244,6 +2481,9 @@ async function handleRequest(req, env, ctx) {
     return html(adminPage());
   }
 
+  if (path === "/m3u8" && (method === "GET" || method === "HEAD")) {
+    try { return await handleM3u8(env, req, url, ctx); } catch { return json({ error: "m3u8 failed" }, 500); }
+  }
   const isCmsPath =
     path.startsWith("/api.php/provide/vod") ||
     path === "/api/vod" || path === "/api/catalog" ||
@@ -2251,7 +2491,34 @@ async function handleRequest(req, env, ctx) {
   if (isCmsPath && (method === "GET" || method === "HEAD")) {
     const auth = await cmsAuth(env, req, url);
     if (!auth.ok) return json({ code: 0, msg: auth.msg, list: [] }, auth.status);
-    try { return await handleCms(env, url); } catch (e) { return json({ code: 0, msg: (e && e.message) || String(e), list: [] }, 500); }
+    // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
+    // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
+    const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
+    const cmsCacheKey = new Request(url.origin + "/cms-cache?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheable = !url.searchParams.get("wd");
+    try {
+      const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
+      if (hit) return hit;
+    } catch {}
+    try {
+      const res = await handleCms(env, url);
+      if (res.status === 200) {
+        const ac = (url.searchParams.get("ac") || "").toLowerCase();
+        const ttl = ac === "detail" ? 600 : 300;
+        const body = await res.text();
+        let cacheable = false;
+        try { cacheable = cmsCacheable && JSON.parse(body).code === 1; } catch {}
+        const out = new Response(body, { status: 200, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=" + ttl, "X-Robots-Tag": "noindex, nofollow" } });
+        if (cacheable) {
+          try {
+            const put = caches.default.put(cmsCacheKey, out.clone());
+            if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put;
+          } catch {}
+        }
+        return out;
+      }
+      return res;
+    } catch (e) { return json({ code: 0, msg: (e && e.message) || String(e), list: [] }, 500); }
   }
   return json({ error: "not found: " + path }, 404);
 }
