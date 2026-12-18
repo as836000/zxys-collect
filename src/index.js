@@ -445,6 +445,7 @@ function buildWhere(sp, excludeIds) {
   }
   return { where: conds.length ? " WHERE " + conds.join(" AND ") : "", binds };
 }
+const countCache = new Map();
 async function queryList(env, sp, opts = {}) {
   requireDb(env);
   const limit = clampInt(sp.get("limit"), 20, 1, CMS_MAX_LIMIT);
@@ -457,9 +458,17 @@ async function queryList(env, sp, opts = {}) {
   ).bind(...binds, qLimit, qOffset).all();
   const rows = rowsRes.results || [];
   let total;
+  const countKey = where + "|" + binds.join(",");
+  const cachedCount = countCache.get(countKey);
   try {
-    const totalRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items" + where).bind(...binds).first();
-    total = totalRow && totalRow.c ? totalRow.c : 0;
+    if (cachedCount && Date.now() - cachedCount.at < 30000) {
+      total = cachedCount.total;
+    } else {
+      const totalRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items" + where).bind(...binds).first();
+      total = totalRow && totalRow.c ? totalRow.c : 0;
+      if (countCache.size > 50) countCache.clear();
+      countCache.set(countKey, { at: Date.now(), total });
+    }
   } catch {
     // D1 过载降级：total 近似（本页之前 + 本页 + 是否可能还有下一页），列表照常返回不 500
     total = qOffset + rows.length + (rows.length >= qLimit && qLimit > 0 ? limit : 0);
@@ -508,8 +517,7 @@ async function queryMergedList(env, sp) {
       limit: page === 1 ? Math.max(0, limit - f) : limit,
       offset: page === 1 ? 0 : (limit - f) + (page - 2) * limit,
     });
-    const restCands = await queryWebForRows(env, q.rows);
-    const itemVods = q.rows.map((r) => toVod(enrichRowWithWeb(r, restCands), false));
+    const itemVods = q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false));
     const total = q.total + f;
     return {
       page, limit, total,
