@@ -309,6 +309,18 @@ check("search same-title dedupe playable first", sameList.length === 1 && !sameL
 const detailMerged = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(std.id + ":106")));
 const dm0 = (detailMerged.data.list || [])[0] || {};
 check("detail merges same-title lines playable first", (dm0.vod_play_from || "").startsWith("测试线路") && (dm0.vod_play_from || "").includes("m3u8线"), JSON.stringify(dm0.vod_play_from));
+// 量子死线屏蔽：只有量子条目的片搜索标注暂无可用线路、详情不输出 liangzi/lzm3u8
+const searchLz = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("量子独有剧")));
+const lzHit = (searchLz.data.list || []).find((x) => x.vod_name === "量子独有剧");
+check("quantum-only search annotated 暂无可用线路", !!lzHit && (lzHit.vod_remarks || "").includes("暂无可用线路"), JSON.stringify(searchLz.data.list));
+const detailLz = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(lzHit ? lzHit.vod_id : "0")));
+const dlz0 = (detailLz.data.list || [])[0] || {};
+check("quantum-only detail hides dead lines", !dlz0.vod_play_url && !(dlz0.vod_play_from || "").includes("lzm3u8") && (dlz0.vod_remarks || "").includes("暂无可用线路"), JSON.stringify(dlz0).slice(0, 300));
+const homeLz = await req("GET", cmsPath("/api.php/provide/vod/?ac=list&pg=1&limit=30"));
+check("home excludes quantum-only item", !(homeLz.data.list || []).some((x) => x.vod_name === "量子独有剧"), JSON.stringify((homeLz.data.list || []).map((x) => x.vod_name)));
+// 上游搜索翻页补正剧：第 1 页只有外传，正剧在第 2 页，搜索第一条应是正剧且能播
+const searchPg = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("分页正剧")));
+check("upstream search page2 exact title first", (searchPg.data.list || [])[0] && searchPg.data.list[0].vod_name === "分页正剧", JSON.stringify((searchPg.data.list || []).map((x) => x.vod_name)));
 const webDel = await req("DELETE", "/api/admin/web-sources/" + webSid, { auth: "bearer" });
 const webAfterDel = await req("GET", "/api/admin/web-items", { auth: "bearer" });
 check("web delete cleans items", webDel.status === 200 && (webAfterDel.data.items || []).length === 0, JSON.stringify(webAfterDel.data).slice(0, 120));

@@ -291,7 +291,8 @@ function toVod(row, detail) {
     vod_lang: row.lang || "",
     vod_time: row.source_time || "",
   };
-  if (row.check_status === "dead") out.vod_remarks = (out.vod_remarks ? out.vod_remarks + " · " : "") + "可能失效";
+  if ((row.has_play || row.play_url) && !hasUsableLine(row)) out.vod_remarks = (out.vod_remarks ? out.vod_remarks + " · " : "") + "暂无可用线路";
+  else if (row.check_status === "dead") out.vod_remarks = (out.vod_remarks ? out.vod_remarks + " · " : "") + "可能失效";
   if (detail) {
     out.vod_actor = row.actor || "";
     out.vod_director = row.director || "";
@@ -305,8 +306,8 @@ function toVod(row, detail) {
 }
 // 性能：列表/合并只查窄列，绝不 SELECT * 拉 raw_json/content/play_url 大字段（2026-12-18 线上 D1 过载 500 根因）
 const CMS_MAX_LIMIT = 30;
-const ITEM_LIST_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,actor,director,source_time,(play_url<>'') AS has_play,check_status,check_fails";
-const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time,check_status,check_fails";
+const ITEM_LIST_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,actor,director,source_time,play_from,(play_url<>'') AS has_play,check_status,check_fails,checked_at";
+const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time,check_status,check_fails,checked_at";
 const WEB_COLS = "id,source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,collected_at,updated_at,matched_source_id,matched_vod_id,matched_at";
 // ---------- 网页资料合并进 App 输出 ----------
 // 匹配：规范化片名（去空格/标点）相等 + 季数兼容（一方没写季数可配，第一季≠第二季）+ 年份兼容（都有则须相等）。
@@ -355,10 +356,31 @@ function imageScore(u) {
   if (/270|small|thumb|mini/i.test(s)) score -= 200;
   return score;
 }
-// 能播优先：dead 最后、嫌疑(check_fails>0)次之、无播放地址再后（2026-12-18 量子整源404占搜索第一播不了）
+// 量子线路整体失效（2026-12-18 抽样 12 条跨 9 个 CDN 域名 11 条 404）：
+// liangzi/lzm3u8 线未被检测探活通过前，输出层整体屏蔽（详情不输出、搜索/列表排最后、首页不出）；
+// 采集入库保留，检测 Cron 继续探，探活通过（7 天内 checked_at 且无失败）自动放出。
+const SUSPECT_LINE_RE = /^(liangzi|lzm3u8)$/i;
+function isSuspectLine(from) { return SUSPECT_LINE_RE.test(str(from).trim()); }
+function playVerified(r) {
+  if (!r || !r.checked_at || Number(r.check_fails) > 0 || r.check_status === "dead") return false;
+  const t = Date.parse(str(r.checked_at).replace(" ", "T") + "Z");
+  return Number.isFinite(t) && Date.now() - t < 7 * 24 * 3600 * 1000;
+}
+function rowLineNames(r) { return str(r && r.play_from).split("$$$").map((x) => x.trim()).filter(Boolean); }
+function hasUsableLine(r) {
+  if (!r || !(r.has_play || r.play_url)) return false;
+  const names = rowLineNames(r);
+  if (!names.length) return true;
+  return names.some((n) => !isSuspectLine(n)) || playVerified(r);
+}
+// SQL 版「只有量子死线」判定（play_from 恰为量子两线且未探活通过）
+const UNUSABLE_SQL = "(play_from IN ('liangzi$$$lzm3u8','lzm3u8','liangzi') AND NOT (checked_at IS NOT NULL AND COALESCE(check_fails,0)=0 AND COALESCE(check_status,'')<>'dead' AND checked_at > datetime('now','-7 days')))";
+const RANK_ORDER_SQL = "(COALESCE(check_status,'')='dead' OR " + UNUSABLE_SQL + ") ASC, (COALESCE(check_fails,0)>0) ASC, (play_url='') ASC";
+// 能播优先：dead/量子死线最后、嫌疑(check_fails>0)次之、无播放地址再后
 function playRank(r) {
   if (!r) return 9;
   if (r.check_status === "dead") return 3;
+  if ((r.has_play || r.play_url) && !hasUsableLine(r)) return 3;
   if (Number(r.check_fails) > 0) return 2;
   if (!(r.has_play || r.play_url)) return 1;
   return 0;
@@ -367,6 +389,17 @@ function sortPlayableFirst(rows) {
   return rows.sort((a, b) => playRank(a) - playRank(b));
 }
 // 搜索同片多源只出一条（能播的已排前，保留第一条；年份不同不合并）
+// 搜索排序：同名正剧第一、能播的在前、未匹配网页卡和死线条目靠后（网页自动采集会带进一堆同词卡）
+function sortSearchVods(list, wd) {
+  const rank = (v) => {
+    const exact = titlesMatch(v.vod_name || "", wd) ? 0 : 1;
+    let play = 0;
+    if (str(v.vod_id).startsWith("web:")) play = 2;
+    else if (str(v.vod_remarks).includes("暂无可用线路") || str(v.vod_remarks).includes("可能失效")) play = 3;
+    return exact * 10 + play;
+  };
+  return (list || []).map((v, i) => [rank(v), i, v]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((x) => x[2]);
+}
 function dedupeSearchVods(list) {
   const seen = new Set(), out = [];
   for (const v of list || []) {
@@ -560,7 +593,7 @@ function buildWhere(sp, excludeIds, playableOnly) {
   const sid = clampInt(sp.get("source_id") || sp.get("source"), 0, 0, 2147483647);
   if (sid > 0) { conds.push("source_id = ?"); binds.push(sid); }
   // 首页/浏览只出能播的：有播放地址、未标 dead、也无失效嫌疑（搜索保留全部，dead 排最后并标注）
-  if (playableOnly) conds.push("play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0) = 0");
+  if (playableOnly) conds.push("play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0) = 0 AND NOT " + UNUSABLE_SQL);
   if (excludeIds && excludeIds.length) {
     conds.push("id NOT IN (" + excludeIds.map(() => "?").join(",") + ")");
     binds.push(...excludeIds);
@@ -575,10 +608,11 @@ async function queryList(env, sp, opts = {}) {
   const { where, binds } = buildWhere(sp, opts.excludeIds, opts.playableOnly);
   const qLimit = opts.limit !== undefined ? opts.limit : limit;
   const qOffset = opts.offset !== undefined ? opts.offset : (page - 1) * limit;
+  const wdQ = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   const rowsRes = await env.DB.prepare(
     "SELECT " + ITEM_LIST_COLS + " FROM items" + where +
-    " ORDER BY (COALESCE(check_status,'')='dead') ASC, (COALESCE(check_fails,0)>0) ASC, (play_url='') ASC, updated_at DESC, id DESC LIMIT ? OFFSET ?"
-  ).bind(...binds, qLimit, qOffset).all();
+    " ORDER BY " + (wdQ ? "(title = ?) DESC, (title LIKE ?) DESC, " : "") + RANK_ORDER_SQL + ", updated_at DESC, id DESC LIMIT ? OFFSET ?"
+  ).bind(...binds, ...(wdQ ? [wdQ, wdQ + "%"] : []), qLimit, qOffset).all();
   const rows = rowsRes.results || [];
   let total;
   const countKey = where + "|" + binds.join(",");
@@ -624,7 +658,7 @@ async function queryMergedListFresh(env, sp) {
       const q = await queryList(env, sp, { playableOnly: !wd });
       const cands = await queryWebForRows(env, q.rows);
       const vods = q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false));
-      return { page, pagecount: q.pagecount, limit, total: q.total, list: wd ? dedupeSearchVods(vods) : vods };
+      return { page, pagecount: q.pagecount, limit, total: q.total, list: wd ? sortSearchVods(dedupeSearchVods(vods), wd) : vods };
     }
     let cands = await queryWebCandidates(env, wd, limit + 10);
     if (yearFilter) cands = cands.filter((w) => extractYear(w.year) === yearFilter);
@@ -661,7 +695,7 @@ async function queryMergedListFresh(env, sp) {
     return {
       page, limit, total,
       pagecount: limit ? Math.ceil(total / limit) : 0,
-      list: wd ? dedupeSearchVods(page === 1 ? [...front, ...itemVods] : itemVods) : (page === 1 ? [...front, ...itemVods] : itemVods),
+      list: wd ? sortSearchVods(dedupeSearchVods(page === 1 ? [...front, ...itemVods] : itemVods), wd) : (page === 1 ? [...front, ...itemVods] : itemVods),
     };
   } catch (e) {
     // 合并补全失败（D1 过载等）降级为纯 items 列表，绝不整请求 500
@@ -674,7 +708,7 @@ async function queryClasses(env) {
   requireDb(env);
   if (classesCache.cls && Date.now() - classesCache.at < 900000) return classesCache.cls;
   const res = await env.DB.prepare(
-    "SELECT category, COUNT(*) AS c FROM items WHERE category <> '' AND play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 GROUP BY category"
+    "SELECT category, COUNT(*) AS c FROM items WHERE category <> '' AND play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND NOT " + UNUSABLE_SQL + " GROUP BY category"
   ).all();
   const counts = new Map((res.results || []).map((r) => [r.category, r.c]));
   const cls = CATEGORY_ORDER.filter((c) => counts.get(c) > 0)
@@ -1137,12 +1171,12 @@ async function listSearchableSources(env) {
   const res = await env.DB.prepare("SELECT * FROM sources WHERE enabled=1 AND kind IN ('maccms', 'maccms-variant') ORDER BY id").all();
   return res.results || [];
 }
-function buildUpstreamSearchUrl(source, wd) {
+function buildUpstreamSearchUrl(source, wd, pg) {
   const u = new URL(source.api_url);
   u.searchParams.set("ac", "videolist");
   u.searchParams.set("at", "json");
   u.searchParams.set("wd", wd);
-  u.searchParams.set("pg", "1");
+  u.searchParams.set("pg", String(pg || 1));
   u.searchParams.delete("ids");
   u.searchParams.delete("t");
   return u.toString();
@@ -1174,9 +1208,14 @@ async function searchUpstream(env, wd) {
   for (let i = 0; i < sources.length; i += 4) {
     const batch = sources.slice(i, i + 4);
     await Promise.allSettled(batch.map(async (source) => {
-      const data = await fetchUpstreamJson(buildUpstreamSearchUrl(source, wd), env, { timeoutMs: 10000, attempts: 1 });
-      const items = extractList(data).map(normalizeItem).filter((x) => x && x.source_vod_id !== "" && x.title && !isAdultItem(x) && matchesKeyword(x, wd)).slice(0, 50);
-      if (items.length) await upsertItemsMerged(env, source.id, items);
+      // 正剧常不在上游搜索第 1 页（如意搜《狂飙》正剧在第 2 页）：没搜到同名正剧就翻页，最多 3 页
+      for (let pg = 1; pg <= 3; pg++) {
+        const data = await fetchUpstreamJson(buildUpstreamSearchUrl(source, wd, pg), env, { timeoutMs: 10000, attempts: 1 });
+        const items = extractList(data).map(normalizeItem).filter((x) => x && x.source_vod_id !== "" && x.title && !isAdultItem(x) && matchesKeyword(x, wd)).slice(0, 50);
+        if (items.length) await upsertItemsMerged(env, source.id, items);
+        if (items.some((x) => titlesMatch(x.title, wd))) break;
+        if (pg >= extractPagecount(data)) break;
+      }
     }));
   }
 }
@@ -1216,7 +1255,8 @@ async function resolveWebDetail(env, webId) {
   if (matched && !isAdultItem(matched)) {
     await persistWebMatch(env, w, matched);
     const vod = toVod(mergeWebIntoRow(matched, w), true);
-    if (!vod.vod_play_url) vod.vod_remarks = (vod.vod_remarks ? vod.vod_remarks + " · " : "") + "暂无播放源";
+    await mergeSameTitleLines(env, matched, vod);
+    if (!vod.vod_play_url && !str(vod.vod_remarks).includes("暂无")) vod.vod_remarks = (vod.vod_remarks ? vod.vod_remarks + " · " : "") + "暂无播放源";
     return vod;
   }
   return toWebVod(w, true);
@@ -1227,16 +1267,17 @@ async function mergeSameTitleLines(env, row, vod) {
   try {
     const res = await env.DB.prepare(
       "SELECT " + ITEM_DETAIL_COLS + " FROM items WHERE title = ? AND id <> ? AND play_url <> '' " +
-      "ORDER BY (COALESCE(check_status,'')='dead') ASC, (COALESCE(check_fails,0)>0) ASC, updated_at DESC LIMIT 5"
+      "ORDER BY " + RANK_ORDER_SQL + ", updated_at DESC LIMIT 5"
     ).bind(row.title, row.id).all();
     const others = (res.results || []).filter((r) => !isAdultItem(r) && titlesMatch(r.title, row.title) && yearsCompatible(r.year, row.year));
-    if (!others.length) return vod;
     const entries = [];
     const collect = (r) => {
       const froms = str(r.play_from).split("$$$"), urls = str(r.play_url).split("$$$");
       urls.forEach((u, i) => {
         if (!u.trim()) return;
-        entries.push({ from: (froms[i] || ("线路" + (i + 1))).trim(), url: u, rank: playRank(r), m3u8: /\.m3u8(\?|$)/i.test(u) ? 0 : 1 });
+        const from = (froms[i] || ("线路" + (i + 1))).trim();
+        if (isSuspectLine(from) && !playVerified(r)) return; // 量子死线不输出，探活通过才放出
+        entries.push({ from, url: u, rank: playRank(r), m3u8: /\.m3u8(\?|$)/i.test(u) ? 0 : 1 });
       });
     };
     collect(row); others.forEach(collect);
@@ -1247,6 +1288,10 @@ async function mergeSameTitleLines(env, row, vod) {
       seenFrom.add(e.from); fromOut.push(e.from); urlOut.push(e.url);
     }
     if (fromOut.length) { vod.vod_play_from = fromOut.join("$$$"); vod.vod_play_url = urlOut.join("$$$"); }
+    else {
+      vod.vod_play_from = ""; vod.vod_play_url = "";
+      if (!str(vod.vod_remarks).includes("暂无可用线路")) vod.vod_remarks = (vod.vod_remarks ? vod.vod_remarks + " · " : "") + "暂无可用线路";
+    }
   } catch {}
   return vod;
 }
@@ -1288,6 +1333,10 @@ async function resolveDetail(env, idsParam) {
       if (!webCands) webCands = await queryWebForRows(env, [row]);
       const vod = toVod(enrichRowWithWeb(row, webCands), true);
       await mergeSameTitleLines(env, row, vod);
+      if (!vod.vod_play_url) {
+        // 只有量子死线：现搜上游补如意条目再合并线路
+        try { await searchUpstream(env, coreTitle(row.title)); await mergeSameTitleLines(env, row, vod); } catch {}
+      }
       found.push(vod);
     }
   }
@@ -1444,7 +1493,7 @@ async function runPlayChecks(env, limit) {
   ).bind(suspectCap).all();
   const seen = new Set((suspect.results || []).map((r) => r.id));
   const rest = await env.DB.prepare(
-    "SELECT " + cols + " FROM items WHERE play_url<>'' ORDER BY COALESCE(checked_at,'1970-01-01') ASC, updated_at DESC LIMIT ?"
+    "SELECT " + cols + " FROM items WHERE play_url<>'' ORDER BY (play_from LIKE '%lzm3u8%') DESC, COALESCE(checked_at,'1970-01-01') ASC, updated_at DESC LIMIT ?"
   ).bind(cap).all();
   const rows = [...(suspect.results || []), ...(rest.results || []).filter((r) => !seen.has(r.id))].slice(0, cap);
   let ok = 0, dead = 0, unknown = 0, newlyDead = 0;
@@ -1462,7 +1511,7 @@ async function runPlayChecks(env, limit) {
       } catch {}
     }));
   }
-  if (newlyDead) mergedListCache.clear();
+  if (newlyDead || ok) mergedListCache.clear();
   return { checked: rows.length, ok, dead, unknown, newly_dead: newlyDead };
 }
 

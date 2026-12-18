@@ -51,6 +51,10 @@ const EXTRA = [
   makeItem(203, { vod_name: "详情兜底剧", vod_sub: "本地没有" }),
   makeItem(204, { vod_name: "上游独有剧成人版", type_id: 9, type_name: "成人" }),
   makeItem(205, { vod_name: "网页独有剧", vod_sub: "网页先采到" }),
+  // 只有量子死线的片（仿《狂飙》只有量子条目）：输出层应屏蔽并标注暂无可用线路
+  makeItem(206, { vod_name: "量子独有剧", vod_play_from: "liangzi$$$lzm3u8", vod_play_url: "第1集$http://127.0.0.1:8788/share206$$$第1集$http://127.0.0.1:8788/dead206.m3u8" }),
+  // 正剧在上游搜索第 2 页（仿如意搜《狂飙》）
+  makeItem(207, { vod_name: "分页正剧" }),
 ];
 
 function sendJson(res, obj) {
@@ -98,6 +102,11 @@ const server = http.createServer((req, res) => {
       return sendJson(res, { code: 1, list });
     }
     const wd = (u.searchParams.get("wd") || "").trim();
+    if (wd === "分页正剧") {
+      const pg = parseInt(u.searchParams.get("pg") || "1", 10) || 1;
+      const list = pg === 1 ? [makeItem(208, { vod_name: "分页正剧外传" })] : EXTRA.filter((it) => it.vod_id === 207);
+      return sendJson(res, { code: 1, msg: "", page: pg, pagecount: 2, limit: 20, total: 2, list });
+    }
     if (wd) {
       const list = [...ALL, ...EXTRA].filter((it) => it.vod_name.includes(wd));
       return sendJson(res, { code: 1, msg: "", page: 1, pagecount: 1, limit: 20, total: list.length, list });
