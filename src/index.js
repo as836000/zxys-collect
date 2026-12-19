@@ -261,7 +261,10 @@ async function cmsAuth(env, req, url) {
 
 // ---------- 直播输出（2026-12-19 Lin 定：订阅里带直播，只要中央和凤凰）----------
 // 上游直播列表地址存 settings.live_upstream_url，后台可改；默认 CCSH（1788 多仓配置里抽出、
-// 实测凤凰中文/资讯与 CCTV-1 流可达）。本站只过滤转发列表文本，不代理视频流。
+// 实测凤凰中文/资讯与 CCTV-1 流可达）。2026-12-19 Lin 家实测列表能出、点播转圈：
+// 各线最终都跳同一后端（cdn6.cc.cd 等），他家直连不通。改本站代理直播列表+分片，
+// 播放器只连采集站域名；签名校验不查 D1。分片 10 秒一个，1 小时约 720 次 Worker 请求，
+// 免费档 10 万/天够个人看；D1 零增加。直连线保留作备用排在代理线后。
 // 过滤：只留凤凰 + CCTV/央视/CGTN，成人硬排除，每台最多 4 条线，凤凰排最前。
 const DEFAULT_LIVE_UPSTREAM = "https://cdn.jsdmirror.com/gh/CCSH/IPTV@main/live.txt";
 const DEFAULT_LIVE_NAME = "采集站直播";
@@ -319,9 +322,7 @@ function filterLiveChannels(chans) {
     if (!/凤凰/.test(name) && !/^(CCTV|央视|CGTN)/i.test(name)) continue;
     const key = name + '|' + c.url;
     if (seen.has(key)) continue;
-    const n = perName.get(name) || 0;
-    if (n >= 4) continue;
-    seen.add(key); perName.set(name, n + 1);
+    seen.add(key);
     kept.push({ name, url: c.url });
   }
   const rank = (name) => {
@@ -332,8 +333,111 @@ function filterLiveChannels(chans) {
     if (m) return [1, parseInt(m[1], 10)];
     return [2, 0];
   };
-  kept.sort((a, b) => { const ra = rank(a.name), rb = rank(b.name); return ra[0] - rb[0] || ra[1] - rb[1] || a.name.localeCompare(b.name); });
-  return kept;
+  kept.sort((a, b) => { const ra = rank(a.name), rb = rank(b.name); return ra[0] - rb[0] || ra[1] - rb[1] || a.name.localeCompare(b.name) || liveLineRank(a.url) - liveLineRank(b.url); });
+  const capped = [];
+  for (const c of kept) {
+    const n = perName.get(c.name) || 0;
+    if (n >= 4) continue;
+    perName.set(c.name, n + 1);
+    capped.push(c);
+  }
+  return capped;
+}
+
+// 线路排序：https 直链优先，跳转域名/运营商 PLTV 靠后（实测 PLTV 超时、
+// cdn.163189.xyz/live/*/stream.m3u8 跳 expired.html 已死）
+function liveLineRank(u) {
+  let r = 0;
+  try {
+    const x = new URL(u);
+    if (x.protocol !== 'https:') r += 10;
+    if (/\.m3u8$/i.test(x.pathname)) r -= 5;
+    if (/chinamobile\.com$/i.test(x.hostname)) r += 100;
+    if (x.hostname === 'cdn.163189.xyz' && x.pathname.startsWith('/live/')) r += 90;
+    if (/jdshipin\.com$/i.test(x.hostname)) r += 50;
+    if (/163189\.xyz$/i.test(x.hostname) || x.hostname === 'cdn6.cc.cd') r -= 20; // 实测后端通
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(x.hostname)) r += 30; // 裸 IP 线多地域限制
+    if (x.hostname === 'cdn.qd.je') r += 40;
+  } catch { r += 200; }
+  return r;
+}
+async function signedLiveUrl(env, origin, rawUrl, path, ttlSec) {
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const u = b64urlEncode(rawUrl);
+  const sig = (await hmacHex(env.ADMIN_TOKEN, "live." + u + "." + exp)).slice(0, 32);
+  return origin + path + "?u=" + u + "&exp=" + exp + "&sig=" + sig;
+}
+async function verifyLiveSig(env, url) {
+  const u = url.searchParams.get("u") || "";
+  const exp = parseInt(url.searchParams.get("exp") || "0", 10);
+  const sig = url.searchParams.get("sig") || "";
+  if (!u || !env.ADMIN_TOKEN || exp < Math.floor(Date.now() / 1000)) return null;
+  const expect = (await hmacHex(env.ADMIN_TOKEN, "live." + u + "." + exp)).slice(0, 32);
+  if (!timingSafeEqual(sig, expect)) return null;
+  let raw = "";
+  try { raw = b64urlDecode(u); } catch { return null; }
+  if (!/^https?:\/\//i.test(raw) || validateUpstreamUrl(raw, env)) return null;
+  return raw;
+}
+// 直播列表代理：master 的 variant、media 的分片/KEY/MAP 全改走本站签名地址
+async function handleLivePlay(env, req, url) {
+  const rawUrl = await verifyLiveSig(env, url);
+  if (!rawUrl) return json({ error: "unauthorized" }, 401);
+  try {
+    const { text, finalUrl } = await fetchPlaylistText(env, rawUrl);
+    if (!text.includes('#EXTM3U')) throw new Error('not a playlist');
+    const isMaster = /#EXT-X-STREAM-INF/.test(text);
+    const lines = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.startsWith('#') && /URI="/.test(line)) {
+        const m = line.match(/URI="([^"]+)"/);
+        let abs = m[1];
+        try { abs = new URL(m[1], finalUrl).toString(); } catch {}
+        const proxied = await signedLiveUrl(env, url.origin, abs, isMaster ? '/live/play.m3u8' : '/live/seg.ts', 3600);
+        lines.push(line.replace(/URI="[^"]+"/, 'URI="' + proxied + '"'));
+      } else if (!line.startsWith('#')) {
+        let abs = line;
+        try { abs = new URL(line, finalUrl).toString(); } catch {}
+        lines.push(await signedLiveUrl(env, url.origin, abs, isMaster ? '/live/play.m3u8' : '/live/seg.ts', 3600));
+      } else lines.push(line);
+    }
+    return new Response(lines.join("\n") + "\n", {
+      status: 200,
+      headers: { "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8", "Cache-Control": "public, max-age=2", "Access-Control-Allow-Origin": "*" },
+    });
+  } catch {
+    return new Response(null, { status: 302, headers: { Location: rawUrl, "Cache-Control": "no-store" } });
+  }
+}
+// 直播分片代理：流式转发，边缘缓存 1 小时（分片不可变）
+async function handleLiveSeg(env, req, url, ctx) {
+  const rawUrl = await verifyLiveSig(env, url);
+  if (!rawUrl) return json({ error: "unauthorized" }, 401);
+  const cacheKey = new Request(url.origin + '/live-seg-cache?u=' + encodeURIComponent(rawUrl));
+  try { const hit = await caches.default.match(cacheKey); if (hit) return hit; } catch {}
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  let res;
+  try {
+    res = await fetch(rawUrl, {
+      redirect: 'follow', signal: ctrl.signal,
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "Accept": "*/*" },
+    });
+  } catch { clearTimeout(timer); return json({ error: "segment fetch failed" }, 502); }
+  clearTimeout(timer);
+  if (!res.ok || !res.body) return json({ error: "segment HTTP " + res.status }, 502);
+  const out = new Response(res.body, {
+    status: 200,
+    headers: {
+      "Content-Type": res.headers.get("Content-Type") || "video/mp2t",
+      "Cache-Control": "public, max-age=3600",
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
+  try { const put = caches.default.put(cacheKey, out.clone()); if (ctx && ctx.waitUntil) ctx.waitUntil(put); } catch {}
+  return out;
 }
 function buildLiveTxt(chans) {
   const phoenix = chans.filter(c => c.name.includes('凤凰'));
@@ -345,7 +449,7 @@ function buildLiveTxt(chans) {
 }
 async function handleLive(env, req, url, ctx) {
   const cfg = await getLiveConfig(env);
-  const cacheKey = new Request(url.origin + '/live-cache-v1?u=' + encodeURIComponent(cfg.upstream));
+  const cacheKey = new Request(url.origin + '/live-cache-v3?u=' + encodeURIComponent(cfg.upstream));
   try { const hit = await caches.default.match(cacheKey); if (hit) return hit; } catch {}
   if (validateUpstreamUrl(cfg.upstream, env)) return json({ error: '直播上游地址不合法' }, 500);
   let text = '';
@@ -362,7 +466,18 @@ async function handleLive(env, req, url, ctx) {
   }
   const chans = filterLiveChannels(parseLiveChannels(text));
   if (!chans.length) return json({ error: '直播上游里没找到凤凰/央视频道' }, 502);
-  const body = buildLiveTxt(chans);
+  // 每台第一条改本站代理线（他家直连后端不通），其后保留最多 2 条直连备用
+  const outChans = [];
+  const perName = new Map();
+  for (const c of chans) {
+    const n = perName.get(c.name) || 0;
+    if (n >= 3) continue;
+    perName.set(c.name, n + 1);
+    if (n === 0 && env.ADMIN_TOKEN) {
+      outChans.push({ name: c.name, url: await signedLiveUrl(env, url.origin, c.url, '/live/play.m3u8', 7 * 24 * 3600) });
+    } else outChans.push(c);
+  }
+  const body = buildLiveTxt(outChans);
   const out = new Response(body, { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=21600', 'X-Robots-Tag': 'noindex, nofollow' } });
   try { const put = caches.default.put(cacheKey, out.clone()); if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put; } catch {}
   return out;
@@ -2962,6 +3077,11 @@ async function handleRequest(req, env, ctx) {
       if (path === "/config.json") return await handleConfig(env, req, url);
       return await handleLive(env, req, url, ctx);
     } catch (e) { return json({ error: (e && e.message) || String(e) }, 500); }
+  }
+  if ((path === "/live/play.m3u8" || path === "/live/seg.ts") && (method === "GET" || method === "HEAD")) {
+    try {
+      return path === "/live/play.m3u8" ? await handleLivePlay(env, req, url) : await handleLiveSeg(env, req, url, ctx);
+    } catch { return json({ error: "live proxy failed" }, 500); }
   }
   if ((path === "/m3u8" || path === "/m3u8/play.m3u8") && (method === "GET" || method === "HEAD")) {
     try { return await handleM3u8(env, req, url, ctx); } catch { return json({ error: "m3u8 failed" }, 500); }
