@@ -2369,7 +2369,7 @@ input,select,textarea{background:rgba(255,255,255,.85);color:#1d2440;border:1px 
 textarea{width:100%}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
 .err{color:#b02a3f;font-size:13px;min-height:18px}.ok{color:#137a4a;font-size:13px}
-#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:999;max-width:min(92vw,560px);padding:12px 18px;border-radius:14px;background:#b02a3f;color:#fff;font-size:14px;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.28);display:none;text-align:center}
+#toast{position:fixed;left:50%;bottom:calc(28px + env(safe-area-inset-bottom));width:max-content;transform:translateX(-50%);z-index:999;max-width:min(92vw,560px);padding:12px 18px;border-radius:14px;background:#b02a3f;color:#fff;font-size:16px;font-weight:700;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.28);display:none;text-align:center}
 #toast.ok{background:#137a4a}
 .card.big h2{font-size:20px}.card.big input,.card.big select{font-size:17px;min-height:56px;border-radius:14px}
 .btn.big{width:100%;min-height:56px;font-size:17px;border-radius:14px}
@@ -2422,7 +2422,9 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <label class="chk"><input id="webRights" type="checkbox"><span>我确认只采公开资料，不绕登录/付费。</span></label>
 <div style="height:8px"></div>
 <button class="btn pri big" id="addWebSource" type="button">添加网站</button>
-<p class="ok" id="addWebMsg" style="font-size:15px;margin-top:10px"></p>
+<p class="ok" id="addWebMsg" style="font-size:16px;font-weight:700;margin-top:10px"></p>
+<h3 id="mySitesTitle" style="margin:18px 0 4px;font-size:17px">已加的站</h3>
+<div id="mySites"><p>读取中…</p></div>
 </div>
 
 <div class="card big">
@@ -2443,7 +2445,6 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <p>搜索模板用 <b>{keyword}</b> 代表关键词。加网站时没认出的，在这里补填。</p>
 <div class="row"><select id="webKey"><option value="generic">通用网页</option><option value="iqiyi">爱奇艺页面</option><option value="tencent">腾讯视频页面</option><option value="youku">优酷页面</option></select><input id="webSearchTemplate" placeholder="搜索 URL 模板（可留空）如 https://example.com/search?key={keyword}" style="flex:1;min-width:260px"></div>
 <div class="row"><button class="btn" id="reloadWeb" type="button">刷新网页库</button></div>
-<div id="webSources"></div>
 <h2 style="margin-top:18px">批量导入影视详情页网址</h2>
 <p>每行一个详情页 URL，最多 100 条；网址需属于上面「输剧名采集」里选定的网站。</p>
 <textarea id="webUrls" rows="5" placeholder="https://www.example.com/movie/123.html
@@ -2512,7 +2513,7 @@ function showToast(m, ok){
   if(!m){ t.style.display='none'; return; }
   t.textContent=m; t.className=ok?'ok':''; t.style.display='block';
   if(toastTimer) clearTimeout(toastTimer);
-  toastTimer=setTimeout(function(){ t.style.display='none'; }, ok?4000:7000);
+  toastTimer=setTimeout(function(){ t.style.display='none'; }, ok?5000:9000);
 }
 function showErr(m){ document.getElementById('globalErr').textContent=m||''; showToast(m||'', false); }
 function showOk(m){ document.getElementById('globalErr').textContent=''; showToast(m||'', true); }
@@ -2662,23 +2663,47 @@ document.getElementById('importCsv').addEventListener('click',function(){
 function webApi(path, opts){ return api(path,opts); }
 function loadWebSources(){
   webApi('/api/admin/web-sources').then(function(d){
-    var box=document.getElementById('webSources'), sel=document.getElementById('webSourceSelect'); var prevSel=sel.value; box.textContent=''; sel.textContent='';
-    (d.sources||[]).forEach(function(src){ var o=document.createElement('option'); o.value=src.id; o.textContent='#'+src.id+' '+src.name; sel.appendChild(o);
-      var row=document.createElement('div'); row.className='src'; var h=document.createElement('div'); h.className='nm'; h.textContent=src.name+' · '+(src.enabled?'启用':'停用'); row.appendChild(h);
+    var list=d.sources||[];
+    var sel=document.getElementById('webSourceSelect'); var prevSel=sel.value; sel.textContent='';
+    var box=document.getElementById('mySites'); box.textContent='';
+    document.getElementById('mySitesTitle').textContent='已加的站（共 '+list.length+' 个）';
+    list.forEach(function(src){ var o=document.createElement('option'); o.value=src.id; o.textContent=src.name; sel.appendChild(o);
+      var row=document.createElement('div'); row.className='src';
+      var h=document.createElement('div'); h.className='nm'; h.textContent=src.name+' · '+(src.enabled?'启用中':'已停用'); row.appendChild(h);
       var u=document.createElement('div'); u.className='url'; u.textContent=src.base_url; row.appendChild(u);
-      var m=document.createElement('div'); m.className='meta'; m.textContent='上次采集：'+(src.last_collect_at||'尚未采集')+' · 更新周期 '+src.interval_minutes+' 分钟'+(src.last_error?' · '+src.last_error:''); row.appendChild(m);
-      var b=document.createElement('button'); b.className='btn'; b.type='button'; b.textContent=src.enabled?'停用':'启用'; b.onclick=function(){ webApi('/api/admin/web-sources/'+src.id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!src.enabled})}).then(loadWebSources).catch(function(e){showErr(e.message);}); }; row.appendChild(b);
-      var del=document.createElement('button'); del.className='btn del'; del.type='button'; del.textContent='删除'; del.onclick=function(){ if(confirm('删除这个网页源及其采集资料？')) webApi('/api/admin/web-sources/'+src.id,{method:'DELETE'}).then(loadWebSources).then(loadWebItems).catch(function(e){showErr(e.message);}); }; row.appendChild(del); box.appendChild(row);
-    }); if(!(d.sources||[]).length){ box.textContent='还没有网页采集源'; sel.innerHTML='<option value="">先添加网站</option>'; } else { var pick=null; for(var i=0;i<sel.options.length;i++){ if(sel.options[i].value===prevSel) pick=prevSel; } if(!pick){ for(var j=0;j<sel.options.length;j++){ if(/TMDB/i.test(sel.options[j].textContent)) { pick=sel.options[j].value; break; } } } if(pick) sel.value=pick; }
-  }).catch(function(e){showErr(e.message);});
+      var btns=document.createElement('div'); btns.className='row';
+      var b=document.createElement('button'); b.className='btn'; b.type='button'; b.textContent=src.enabled?'停用':'启用';
+      b.onclick=function(){ webApi('/api/admin/web-sources/'+src.id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!src.enabled})}).then(function(){ showOk(src.name+(src.enabled?' 已停用':' 已启用')); loadWebSources(); }).catch(function(e){showErr(e.message);}); };
+      btns.appendChild(b);
+      var del=document.createElement('button'); del.className='btn del'; del.type='button'; del.textContent='删除';
+      del.onclick=function(){ if(!confirm('删除「'+src.name+'」这个站？它采的资料也会一起删。')) return; if(!confirm('再确认一次：真的删除「'+src.name+'」？')) return;
+        del.disabled=true; del.textContent='删除中…';
+        webApi('/api/admin/web-sources/'+src.id,{method:'DELETE'}).then(function(){ showOk('已删除：'+src.name); loadWebSources(); loadWebItems(); }).catch(function(e){ del.disabled=false; del.textContent='删除'; showErr('删除失败：'+e.message); }); };
+      btns.appendChild(del); row.appendChild(btns); box.appendChild(row);
+    });
+    if(!list.length){ box.innerHTML='<p>还没加站，在上面填名字和网址添加。</p>'; sel.innerHTML='<option value="">先添加网站</option>'; }
+    else { var pick=null; for(var i=0;i<sel.options.length;i++){ if(sel.options[i].value===prevSel) pick=prevSel; }
+      if(!pick){ for(var j=0;j<sel.options.length;j++){ if(/TMDB/i.test(sel.options[j].textContent)) { pick=sel.options[j].value; break; } } }
+      if(pick) sel.value=pick; }
+  }).catch(function(e){ document.getElementById('mySites').innerHTML='<p>站点列表读取失败：'+e.message+'</p>'; showErr(e.message); });
 }
 function loadWebItems(){
   webApi('/api/admin/web-items?limit=30').then(function(d){ var box=document.getElementById('webItems'); box.textContent=''; (d.items||[]).forEach(function(it){ var row=document.createElement('div'); row.className='src'; var t=document.createElement('div'); t.className='nm'; t.textContent=it.title||'未命名页面'; row.appendChild(t); var p=document.createElement('div'); p.className='url'; p.textContent=(it.year||'')+' · '+(it.source_name||'')+' · '+it.canonical_url; row.appendChild(p); if(it.description){var desc=document.createElement('div');desc.className='meta';desc.textContent=it.description.slice(0,220);row.appendChild(desc);} box.appendChild(row); }); if(!(d.items||[]).length) box.textContent='暂无采集资料'; }).catch(function(e){showErr(e.message);});
 }
 document.getElementById('addWebSource').addEventListener('click',function(){
+  var btn=this, msgEl=document.getElementById('addWebMsg');
+  function fail(m, focusId){ msgEl.style.color='#b02a3f'; msgEl.textContent=m; showErr(m);
+    if(focusId){ var el=document.getElementById(focusId); if(el){ el.scrollIntoView({block:'center'}); if(el.focus) el.focus(); } } }
   var baseRaw=document.getElementById('webBase').value.trim();
-  if(baseRaw && !/^https?:\/\//i.test(baseRaw)) baseRaw='https://'+baseRaw;
+  if(!baseRaw){ fail('先填网站网址，再点添加。','webBase'); return; }
+  if(!/^https?:\/\//i.test(baseRaw)) baseRaw='https://'+baseRaw;
   var host=''; try{ host=new URL(baseRaw).hostname.toLowerCase(); }catch(e){}
+  if(!host){ fail('网址不对，检查一下再添加。','webBase'); return; }
+  if(!document.getElementById('webRights').checked){
+    var chk=document.getElementById('webRights'); chk.parentNode.style.outline='3px solid #b02a3f';
+    fail('先勾上上面那句确认，才能添加。','webRights'); return;
+  }
+  document.getElementById('webRights').parentNode.style.outline='';
   var nameVal=document.getElementById('webName').value.trim()||host;
   var keyVal=document.getElementById('webKey').value, tplVal=document.getElementById('webSearchTemplate').value.trim(), inferred=true;
   if(!tplVal){
@@ -2688,8 +2713,17 @@ document.getElementById('addWebSource').addEventListener('click',function(){
     else if(/(^|\.)youku\.com$/.test(host)){ keyVal='youku'; tplVal='https://so.youku.com/search_video/q_{keyword}'; }
     else { keyVal='generic'; inferred=false; }
   }
-  var body={name:nameVal,base_url:baseRaw,site_key:keyVal,search_url_template:tplVal,rights_confirmed:document.getElementById('webRights').checked};
-  webApi('/api/admin/web-sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(function(d){var nm=(d.source&&d.source.name)||body.name;var msg='网站已添加：'+nm+(inferred?'，可以直接输剧名采集。':'。没认出它的搜索方式，可在高级设置里补搜索模板，或批量导入详情网址。');document.getElementById('addWebMsg').textContent=msg;showOk(msg);document.getElementById('webName').value='';document.getElementById('webBase').value='';document.getElementById('webSearchTemplate').value='';document.getElementById('webRights').checked=false;loadWebSources();}).catch(function(e){document.getElementById('addWebMsg').textContent='添加失败：'+e.message;showErr(e.message);});
+  var body={name:nameVal,base_url:baseRaw,site_key:keyVal,search_url_template:tplVal,rights_confirmed:true};
+  btn.disabled=true; btn.textContent='添加中…'; msgEl.style.color=''; msgEl.textContent='正在添加「'+nameVal+'」…';
+  webApi('/api/admin/web-sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+  .then(function(d){ var nm=(d.source&&d.source.name)||body.name;
+    var msg='已添加：'+nm+'，在下面「已加的站」里能看到。'+(inferred?'':'没认出它的搜索方式，可在高级设置里补搜索模板。');
+    msgEl.style.color='#137a4a'; msgEl.textContent=msg; showOk(msg);
+    document.getElementById('webName').value=''; document.getElementById('webBase').value='';
+    document.getElementById('webSearchTemplate').value=''; document.getElementById('webRights').checked=false;
+    loadWebSources(); })
+  .catch(function(e){ fail('添加失败：'+e.message); })
+  .then(function(){ btn.disabled=false; btn.textContent='添加网站'; });
 });
 document.getElementById('startWebImport').addEventListener('click',function(){ var urls=document.getElementById('webUrls').value.split(/\\r?\\n/).map(function(x){return x.trim();}).filter(Boolean); var sid=Number(document.getElementById('webSourceSelect').value); if(!sid||!urls.length){showErr('先选择网页采集源，并粘贴详情页网址');return;} webApi('/api/admin/web-import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,urls:urls})}).then(function(d){document.getElementById('webResult').textContent='任务已创建：#'+d.task_id+'。采集完成后点击刷新网页库。';showOk('批量采集任务已创建：#'+d.task_id);}).catch(function(e){showErr(e.message);}); });
 document.getElementById('startWebSearch').addEventListener('click',function(){ var sid=Number(document.getElementById('webSourceSelect').value), keyword=document.getElementById('webKeyword').value.trim(); if(!sid||!keyword){showErr('先选择来源并输入关键词');return;} webApi('/api/admin/web-search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,keyword:keyword})}).then(function(d){document.getElementById('webResult').textContent='搜索采集任务已创建：#'+d.task_id+'。完成后刷新网页库。';showOk('搜索采集任务已创建：#'+d.task_id);}).catch(function(e){showErr(e.message);}); });
