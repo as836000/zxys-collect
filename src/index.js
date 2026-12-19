@@ -1617,7 +1617,7 @@ async function fetchPublicHtml(url, env) {
 // ---------- 网页源播放线路（MacCMS 类站，如小宝：详情页 sid 分组/nid 集数，播放页 player_aaaa 藏 m3u8）----------
 // 按需抓：详情时才抓，抓到存 web_items 缓存复用（有线 7 天、无线 1 天负缓存），同片不重复抓；失败不影响现有线路。
 function isMaccmsWebItem(w) {
-  try { return /\/vod\/detail\/id\/\d+/i.test(new URL(w.canonical_url).pathname); } catch { return false; }
+  try { return /\/(?:vod\/detail\/id\/\d+|voddetail\/\d+\.html)/i.test(new URL(w.canonical_url).pathname); } catch { return false; }
 }
 function decodePlayerUrl(u, encrypt) {
   let out = str(u).trim();
@@ -1653,9 +1653,9 @@ async function fetchWebPlayLines(env, w) {
     if (isAdultWebMeta(parseWebMetadata(page.html, page.finalUrl))) return null;
     // 详情页集数：/vod/play/id/<id>/sid/<组>/nid/<集>，同 sid+nid 去重（「立即播放」与第1集重复）
     const groups = new Map();
-    for (const m of page.html.matchAll(/href=["']([^"']*\/vod\/play\/id\/\d+\/sid\/(\d+)\/nid\/(\d+)(?:\.html)?[^"']*)["'][^>]*>([\s\S]{0,120}?)<\/a>/gi)) {
-      const sid = m[2], nid = Number(m[3]);
-      const name = stripTags(m[4]).replace(/[$#]/g, "").slice(0, 40);
+    for (const m of page.html.matchAll(/href=["']([^"']*(?:\/vod\/play\/id\/\d+\/sid\/(\d+)\/nid\/(\d+)(?:\.html)?|\/vodplay\/\d+-(\d+)-(\d+)\.html)[^"']*)["'][^>]*>([\s\S]{0,120}?)<\/a>/gi)) {
+      const sid = m[2] || m[4], nid = Number(m[3] || m[5]);
+      const name = stripTags(m[6]).replace(/[$#]/g, "").slice(0, 40);
       if (!groups.has(sid)) groups.set(sid, new Map());
       const eps = groups.get(sid);
       if (!eps.has(nid) || (name && !/立即播放|播放/.test(name))) eps.set(nid, { nid, name: name && !/立即播放/.test(name) ? name : "第" + nid + "集", href: decodeHtml(m[1]) });
@@ -1675,9 +1675,9 @@ async function fetchWebPlayLines(env, w) {
           const pp = await fetchPublicHtml(playUrl, env);
           const pa = parsePlayerAaaa(pp.html);
           if (!pa) return;
-          if (/^https?:\/\//i.test(pa.url)) got.set(e.nid, pa.url);
+          if (/^https?:\/\//i.test(pa.url) && /\.(?:m3u8|mp4)(?:[?#]|$)/i.test(pa.url)) got.set(e.nid, pa.url);
           const next = eps.find((x) => x.nid === e.nid + 1);
-          if (next && /^https?:\/\//i.test(pa.url_next)) got.set(next.nid, pa.url_next);
+          if (next && /^https?:\/\//i.test(pa.url_next) && /\.(?:m3u8|mp4)(?:[?#]|$)/i.test(pa.url_next)) got.set(next.nid, pa.url_next);
         }));
         void settled;
         if (i + 4 < todo.length) await sleep(150);
@@ -1736,6 +1736,7 @@ async function collectOneWebUrl(env, source, url, taskId, keyword) {
   if (finalHost !== base.hostname && !finalHost.endsWith('.' + base.hostname)) throw new Error('网页重定向到了采集源域名之外，已拒绝');
   const meta = parseWebMetadata(page.html, page.finalUrl);
   if (!meta.title) throw new Error('页面未发现可识别的标题元数据');
+  meta.title = meta.title.replace(/详情介绍[\s\S]*$/, '').trim() || meta.title;
   if (meta.site_name) meta.title = meta.title.replace(new RegExp("\\s*[-—|]\\s*" + meta.site_name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*$"), "").trim() || meta.title;
   if (isAdultWebMeta(meta)) throw new Error('命中成人/伦理/三级/色情/情色硬排除，未入库');
   // 关键词搜索相关性：标题不含关键词的（搜索页侧栏推荐等）不入库
@@ -1766,7 +1767,7 @@ async function runWebTask(env, taskId) {
       const links = [...page.html.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
       // 详情链接识别：原有 .html/.shtml、/v_、/x/cover/、/v/，另认 TMDB 式 /(tv|movie)/<纯数字>(-slug)?(?query|#hash|结尾)（/person/<数字>、/tv/<数字>/season/1 子页不认）；同域名限制保留。先保序去重再截 30，避免海报+标题重复链接占名额。
       // 排除导航/分类/留言/播放页（MacCMS 站搜索页满是这类 .html 链接，采进来全是垃圾卡）
-      urls = [...new Set(links.map(m => { try { return new URL(decodeHtml(m[1]), page.finalUrl).toString(); } catch { return ''; } }).filter(x => x && new URL(x).hostname === new URL(source.base_url).hostname && !/(?:\/gbook\/|\/label\/|\/map\/|\/vod\/type\/|\/vod\/search|\/vod\/play\/|\/search(?:[/?#]|$))/i.test(x) && /(?:\.(?:html?|shtml)(?:[?#]|$)|\/v_|\/x\/cover\/|\/v\/|\/(?:tv|movie)\/\d+(?:-[^/?#]+)?(?:[?#]|$))/i.test(x)))].slice(0, 30);
+      urls = [...new Set(links.map(m => { try { return new URL(decodeHtml(m[1]), page.finalUrl).toString(); } catch { return ''; } }).filter(x => x && new URL(x).hostname === new URL(source.base_url).hostname && !/(?:\/gbook(?:[/?#]|$)|\/label\/|\/map\/|\/vod\/type\/|\/vod\/search|\/vod\/play\/|\/vodtype\/|\/vodsearch\/|\/vodplay\/|\/search(?:[/?#]|$))/i.test(x) && /(?:\.(?:html?|shtml)(?:[?#]|$)|\/v_|\/x\/cover\/|\/v\/|\/(?:tv|movie)\/\d+(?:-[^/?#]+)?(?:[?#]|$))/i.test(x)))].slice(0, 30);
       if (!urls.length) throw new Error('搜索页没有识别到详情页链接；可改用批量网址导入');
     }
     // 单次执行最多采 20 个网址（Worker 子请求预算），剩余自动排成新任务由 Cron 继续，避免 100 条一口气打爆。
@@ -2519,8 +2520,9 @@ function showErr(m){ document.getElementById('globalErr').textContent=m||''; sho
 function showOk(m){ document.getElementById('globalErr').textContent=''; showToast(m||'', true); }
 function api(path, opts){
   opts=opts||{}; opts.headers=opts.headers||{};
+  if(window.AbortController&&!opts.signal){ var ctrl=new AbortController(); opts.signal=ctrl.signal; setTimeout(function(){ ctrl.abort(); },20000); }
   var isJson=opts.body&&opts.headers['Content-Type']==='application/json';
-  return fetch(path,opts).then(function(r){
+  return fetch(path,opts).catch(function(e){ throw new Error(e&&e.name==='AbortError'?'请求超时，刷新页面重试':'网络请求失败：'+(e&&e.message||e)); }).then(function(r){
     return r.json().catch(function(){ return {}; }).then(function(d){
       if(r.status===401){ location.href='/login?next=/admin'; throw new Error('请重新登录'); }
       if(!r.ok) throw new Error(d.error||('HTTP '+r.status));
@@ -2547,7 +2549,7 @@ function loadSub(){
       box.innerHTML=''; var p2=document.createElement('span'); p2.className='pill off'; p2.textContent='尚未生成'; box.appendChild(p2);
       box.appendChild(document.createTextNode(' 点「重新生成令牌」生成后，把带令牌的地址填进播放器壳。'));
     }
-  }).catch(function(e){ showErr(e.message); });
+  }).catch(function(e){ document.getElementById('subState').textContent='订阅链接读取失败：'+e.message+'（刷新页面重试）'; showErr(e.message); });
 }
 document.getElementById('subRotate').addEventListener('click',function(){
   if(!confirm('确定重新生成订阅令牌？旧令牌立即失效，播放器壳要改填新地址。')) return;
@@ -2626,7 +2628,7 @@ function loadAll(){
   }).catch(function(){});
   api('/api/admin/sync-logs?limit=15').then(function(d){
     var lines=(d.logs||[]).map(function(l){ return '#'+l.id+' 来源'+l.source_id+' '+l.status+' 拉取'+l.fetched+' 入库'+l.upserted+' 页数'+l.pages+' '+(l.finished_at||'')+(l.error?' | '+l.error:''); });
-    document.getElementById('logs').textContent=lines.length?lines.join('\\n'):'暂无日志';
+    document.getElementById('logs').textContent=lines.length?lines.join(String.fromCharCode(10)):'暂无日志';
   }).catch(function(){});
   loadSub();
 }
@@ -2696,7 +2698,7 @@ document.getElementById('addWebSource').addEventListener('click',function(){
     if(focusId){ var el=document.getElementById(focusId); if(el){ el.scrollIntoView({block:'center'}); if(el.focus) el.focus(); } } }
   var baseRaw=document.getElementById('webBase').value.trim();
   if(!baseRaw){ fail('先填网站网址，再点添加。','webBase'); return; }
-  if(!/^https?:\/\//i.test(baseRaw)) baseRaw='https://'+baseRaw;
+  var lowBase=baseRaw.toLowerCase(); if(lowBase.indexOf('http://')!==0&&lowBase.indexOf('https://')!==0) baseRaw='https://'+baseRaw;
   var host=''; try{ host=new URL(baseRaw).hostname.toLowerCase(); }catch(e){}
   if(!host){ fail('网址不对，检查一下再添加。','webBase'); return; }
   if(!document.getElementById('webRights').checked){
@@ -2707,11 +2709,11 @@ document.getElementById('addWebSource').addEventListener('click',function(){
   var nameVal=document.getElementById('webName').value.trim()||host;
   var keyVal=document.getElementById('webKey').value, tplVal=document.getElementById('webSearchTemplate').value.trim(), inferred=true;
   if(!tplVal){
-    if(/(^|\.)themoviedb\.org$/.test(host)){ keyVal='generic'; tplVal='https://www.themoviedb.org/search?query={keyword}&language=zh-CN'; }
-    else if(/(^|\.)iqiyi\.com$/.test(host)){ keyVal='iqiyi'; tplVal='https://so.iqiyi.com/so/q_{keyword}'; }
-    else if(/(^|\.)v\.qq\.com$/.test(host)){ keyVal='tencent'; tplVal='https://v.qq.com/x/search/?q={keyword}'; }
-    else if(/(^|\.)youku\.com$/.test(host)){ keyVal='youku'; tplVal='https://so.youku.com/search_video/q_{keyword}'; }
-    else { keyVal='generic'; inferred=false; }
+    if((host==='themoviedb.org'||host.slice(-15)==='.themoviedb.org')){ keyVal='generic'; tplVal='https://www.themoviedb.org/search?query={keyword}&language=zh-CN'; }
+    else if((host==='iqiyi.com'||host.slice(-10)==='.iqiyi.com')){ keyVal='iqiyi'; tplVal='https://so.iqiyi.com/so/q_{keyword}'; }
+    else if((host==='v.qq.com'||host.slice(-9)==='.v.qq.com')){ keyVal='tencent'; tplVal='https://v.qq.com/x/search/?q={keyword}'; }
+    else if((host==='youku.com'||host.slice(-10)==='.youku.com')){ keyVal='youku'; tplVal='https://so.youku.com/search_video/q_{keyword}'; }
+    else { keyVal='generic'; tplVal='https://'+host+'/vodsearch/-------------.html?wd={keyword}'; }
   }
   var body={name:nameVal,base_url:baseRaw,site_key:keyVal,search_url_template:tplVal,rights_confirmed:true};
   btn.disabled=true; btn.textContent='添加中…'; msgEl.style.color=''; msgEl.textContent='正在添加「'+nameVal+'」…';
@@ -2725,9 +2727,9 @@ document.getElementById('addWebSource').addEventListener('click',function(){
   .catch(function(e){ fail('添加失败：'+e.message); })
   .then(function(){ btn.disabled=false; btn.textContent='添加网站'; });
 });
-document.getElementById('startWebImport').addEventListener('click',function(){ var urls=document.getElementById('webUrls').value.split(/\\r?\\n/).map(function(x){return x.trim();}).filter(Boolean); var sid=Number(document.getElementById('webSourceSelect').value); if(!sid||!urls.length){showErr('先选择网页采集源，并粘贴详情页网址');return;} webApi('/api/admin/web-import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,urls:urls})}).then(function(d){document.getElementById('webResult').textContent='任务已创建：#'+d.task_id+'。采集完成后点击刷新网页库。';showOk('批量采集任务已创建：#'+d.task_id);}).catch(function(e){showErr(e.message);}); });
+document.getElementById('startWebImport').addEventListener('click',function(){ var urls=document.getElementById('webUrls').value.split(String.fromCharCode(10)).map(function(x){return x.trim();}).filter(Boolean); var sid=Number(document.getElementById('webSourceSelect').value); if(!sid||!urls.length){showErr('先选择网页采集源，并粘贴详情页网址');return;} webApi('/api/admin/web-import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,urls:urls})}).then(function(d){document.getElementById('webResult').textContent='任务已创建：#'+d.task_id+'。采集完成后点击刷新网页库。';showOk('批量采集任务已创建：#'+d.task_id);}).catch(function(e){showErr(e.message);}); });
 document.getElementById('startWebSearch').addEventListener('click',function(){ var sid=Number(document.getElementById('webSourceSelect').value), keyword=document.getElementById('webKeyword').value.trim(); if(!sid||!keyword){showErr('先选择来源并输入关键词');return;} webApi('/api/admin/web-search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,keyword:keyword})}).then(function(d){document.getElementById('webResult').textContent='搜索采集任务已创建：#'+d.task_id+'。完成后刷新网页库。';showOk('搜索采集任务已创建：#'+d.task_id);}).catch(function(e){showErr(e.message);}); });
-function loadWebTasks(){ Promise.all([webApi('/api/admin/web-tasks?limit=10'),webApi('/api/admin/web-logs?limit=10')]).then(function(a){ var lines=(a[0].tasks||[]).map(function(t){return '任务#'+t.id+' '+t.task_type+' '+t.status+(t.error?' · '+t.error:'');}); var logs=(a[1].logs||[]).map(function(l){return l.status+' '+(l.title||l.url||'')+(l.message?' · '+l.message:'');}); document.getElementById('webTasks').textContent=(lines.concat(logs).join('\n')||'暂无任务'); }).catch(function(e){showErr(e.message);}); }
+function loadWebTasks(){ Promise.all([webApi('/api/admin/web-tasks?limit=10'),webApi('/api/admin/web-logs?limit=10')]).then(function(a){ var lines=(a[0].tasks||[]).map(function(t){return '任务#'+t.id+' '+t.task_type+' '+t.status+(t.error?' · '+t.error:'');}); var logs=(a[1].logs||[]).map(function(l){return l.status+' '+(l.title||l.url||'')+(l.message?' · '+l.message:'');}); document.getElementById('webTasks').textContent=(lines.concat(logs).join(String.fromCharCode(10))||'暂无任务'); }).catch(function(e){showErr(e.message);}); }
 document.getElementById('reloadWeb').addEventListener('click',function(){loadWebSources();loadWebItems();loadWebTasks();});
 loadWebSources(); loadWebItems(); loadWebTasks();
 loadAll();
