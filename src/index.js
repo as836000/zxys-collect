@@ -258,6 +258,125 @@ async function cmsAuth(env, req, url) {
   return { ok: true, via: "token" };
 }
 
+
+// ---------- 直播输出（2026-12-19 Lin 定：订阅里带直播，只要中央和凤凰）----------
+// 上游直播列表地址存 settings.live_upstream_url，后台可改；默认 CCSH（1788 多仓配置里抽出、
+// 实测凤凰中文/资讯与 CCTV-1 流可达）。本站只过滤转发列表文本，不代理视频流。
+// 过滤：只留凤凰 + CCTV/央视/CGTN，成人硬排除，每台最多 4 条线，凤凰排最前。
+const DEFAULT_LIVE_UPSTREAM = "https://cdn.jsdmirror.com/gh/CCSH/IPTV@main/live.txt";
+const DEFAULT_LIVE_NAME = "采集站直播";
+let liveCfgCache = { at: 0, value: null };
+async function getLiveConfig(env) {
+  if (liveCfgCache.value && Date.now() - liveCfgCache.at < 600000) return liveCfgCache.value;
+  let upstream = DEFAULT_LIVE_UPSTREAM, name = DEFAULT_LIVE_NAME;
+  try {
+    const r = await env.DB.prepare("SELECT key, value FROM settings WHERE key IN ('live_upstream_url','live_name')").all();
+    for (const row of (r.results || [])) {
+      if (row.key === 'live_upstream_url' && row.value) upstream = row.value;
+      if (row.key === 'live_name' && row.value) name = row.value;
+    }
+  } catch {}
+  liveCfgCache = { at: Date.now(), value: { upstream, name } };
+  return liveCfgCache.value;
+}
+async function setLiveConfig(env, upstream, name) {
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('live_upstream_url', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')").bind(upstream),
+    env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('live_name', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')").bind(name),
+  ]);
+  liveCfgCache = { at: Date.now(), value: { upstream, name } };
+}
+function parseLiveChannels(text) {
+  const out = [];
+  if (text.includes('#EXTM3U') || text.includes('#EXTINF')) {
+    let name = '';
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (line.startsWith('#EXTINF')) name = line.slice(line.lastIndexOf(',') + 1).trim();
+      else if (/^https?:\/\//i.test(line) && name) { out.push({ name, url: line }); name = ''; }
+    }
+  } else {
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      const i = line.indexOf(',');
+      if (i <= 0) continue;
+      const name = line.slice(0, i).trim();
+      const rest = line.slice(i + 1).trim();
+      if (!name || rest === '#genre#') continue;
+      for (const u of rest.split('#')) {
+        const url = u.trim();
+        if (/^https?:\/\//i.test(url)) out.push({ name, url });
+      }
+    }
+  }
+  return out;
+}
+function filterLiveChannels(chans) {
+  const perName = new Map(); const seen = new Set(); const kept = [];
+  for (const c of chans) {
+    const name = c.name.replace(/\s+/g, '');
+    if (!name || ADULT_BLOCK_RE.test(name)) continue;
+    if (!/凤凰/.test(name) && !/^(CCTV|央视|CGTN)/i.test(name)) continue;
+    const key = name + '|' + c.url;
+    if (seen.has(key)) continue;
+    const n = perName.get(name) || 0;
+    if (n >= 4) continue;
+    seen.add(key); perName.set(name, n + 1);
+    kept.push({ name, url: c.url });
+  }
+  const rank = (name) => {
+    if (name.includes('凤凰中文')) return [0, 0];
+    if (name.includes('凤凰资讯')) return [0, 1];
+    if (name.includes('凤凰')) return [0, 2];
+    const m = name.match(/CCTV-?(\d+)/i);
+    if (m) return [1, parseInt(m[1], 10)];
+    return [2, 0];
+  };
+  kept.sort((a, b) => { const ra = rank(a.name), rb = rank(b.name); return ra[0] - rb[0] || ra[1] - rb[1] || a.name.localeCompare(b.name); });
+  return kept;
+}
+function buildLiveTxt(chans) {
+  const phoenix = chans.filter(c => c.name.includes('凤凰'));
+  const central = chans.filter(c => !c.name.includes('凤凰'));
+  let out = '';
+  if (phoenix.length) out += '凤凰,#genre#\n' + phoenix.map(c => c.name + ',' + c.url).join('\n') + '\n';
+  if (central.length) out += '中央,#genre#\n' + central.map(c => c.name + ',' + c.url).join('\n') + '\n';
+  return out;
+}
+async function handleLive(env, req, url, ctx) {
+  const cfg = await getLiveConfig(env);
+  const cacheKey = new Request(url.origin + '/live-cache-v1?u=' + encodeURIComponent(cfg.upstream));
+  try { const hit = await caches.default.match(cacheKey); if (hit) return hit; } catch {}
+  if (validateUpstreamUrl(cfg.upstream, env)) return json({ error: '直播上游地址不合法' }, 500);
+  let text = '';
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
+    const r = await fetch(cfg.upstream, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: ctrl.signal, redirect: 'follow' });
+    clearTimeout(timer);
+    if (!r.ok) throw new Error('upstream HTTP ' + r.status);
+    text = await r.text();
+    if (text.length > MAX_UPSTREAM_BYTES) throw new Error('upstream too large');
+  } catch (e) {
+    return json({ error: '直播列表拉取失败：' + ((e && e.message) || e) }, 502);
+  }
+  const chans = filterLiveChannels(parseLiveChannels(text));
+  if (!chans.length) return json({ error: '直播上游里没找到凤凰/央视频道' }, 502);
+  const body = buildLiveTxt(chans);
+  const out = new Response(body, { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=21600', 'X-Robots-Tag': 'noindex, nofollow' } });
+  try { const put = caches.default.put(cacheKey, out.clone()); if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put; } catch {}
+  return out;
+}
+async function handleConfig(env, req, url) {
+  const cfg = await getLiveConfig(env);
+  const tk = (url.searchParams.get('tk') || url.searchParams.get('token') || '').trim();
+  const q = tk ? '?tk=' + encodeURIComponent(tk) : '';
+  return json({
+    sites: [{ key: 'zxys-collect', name: SITE_NAME, type: 1, api: url.origin + '/api.php/provide/vod/' + q, searchable: 1, quickSearch: 1, filterable: 1 }],
+    lives: [{ name: cfg.name || DEFAULT_LIVE_NAME, type: 0, url: url.origin + '/live.txt' + q }],
+  });
+}
+
 // ---------- 输出：与壳的 MacCMS 契约对齐（核对对象 VodClient.kt @9aedcfe，见 README 对照表）----------
 function compositeId(row) { return row.source_id + ":" + row.source_vod_id; }
 // 分类归一：30+ 种 type_name -> 大类（按 2026-12-18 线上实际分布定），子类型保留在 vod_sub
@@ -1901,6 +2020,20 @@ async function handleAdmin(env, req, url, ctx) {
     const limit=clampInt(url.searchParams.get('limit'),50,1,100); const r=await env.DB.prepare('SELECT * FROM collection_logs ORDER BY id DESC LIMIT ?').bind(limit).all(); return json({logs:r.results||[]});
   }
 
+  if (path === "/api/admin/live" && method === "GET") {
+    const cfg = await getLiveConfig(env);
+    return json({ upstream: cfg.upstream, name: cfg.name, note: "只输出凤凰+中央频道，成人硬排除；列表缓存6小时。" });
+  }
+  if (path === "/api/admin/live" && (method === "PUT" || method === "POST")) {
+    const b = await readJsonBody(req);
+    const upstream = str(b.upstream).trim();
+    const name = str(b.name).trim().slice(0, 30) || DEFAULT_LIVE_NAME;
+    if (!upstream) return json({ error: "直播列表地址必填" }, 400);
+    const bad = validateUpstreamUrl(upstream, env); if (bad) return json({ error: bad }, 400);
+    await setLiveConfig(env, upstream, name);
+    return json({ ok: true, upstream, name });
+  }
+
   if (path === "/api/admin/stats" && method === "GET") {
     const itemsRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items").first();
     const srcRow = await env.DB.prepare("SELECT COUNT(*) AS c, SUM(CASE WHEN enabled=1 THEN 1 ELSE 0 END) AS en FROM sources").first();
@@ -1926,7 +2059,7 @@ async function handleAdmin(env, req, url, ctx) {
     const plain = randomToken();
     await setSubHash(env, await sha256hex(plain));
     const origin = url.origin;
-    const importUrl = origin + "/api.php/provide/vod/?tk=" + plain;
+    const importUrl = origin + "/config.json?tk=" + plain;
     return json({ ok: true, token_once: plain, import_url: importUrl, note: "请立即复制保存这条地址；刷新页面后不再显示明文，忘记只能重置。" });
   }
 
@@ -2436,6 +2569,12 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <div style="height:8px"></div>
 <button class="btn pri big" id="subCopy" type="button" disabled>复制导入地址</button>
 <div class="row"><button class="linkbtn" id="subRotate" type="button">重新生成链接（旧链接会失效）</button></div>
+<h3 style="margin:18px 0 4px;font-size:17px">直播源</h3>
+<p>订阅里带直播，只出凤凰和中央频道。下面是上游直播列表地址，可改。</p>
+<div class="row"><input id="liveName" placeholder="直播名称" style="flex:1;min-width:120px"></div>
+<div class="row"><input id="liveUpstream" placeholder="直播列表地址（m3u/txt）" style="flex:1;min-width:220px"></div>
+<button class="btn big" id="liveSave" type="button">保存直播源</button>
+<p class="ok" id="liveMsg" style="font-size:16px;font-weight:700;margin-top:10px"></p>
 </div>
 
 <details class="adv" id="advancedBox">
@@ -2565,6 +2704,22 @@ document.getElementById('subCopy').addEventListener('click',function(){
   if(navigator.clipboard&&navigator.clipboard.writeText){ navigator.clipboard.writeText(lastImportUrl).then(function(){ showOk('已复制导入地址，去播放器里粘贴。'); }); }
   else { showErr('请手动复制上面这条地址：'+lastImportUrl); }
 });
+function loadLive(){
+  api('/api/admin/live').then(function(d){
+    document.getElementById('liveName').value=d.name||'';
+    document.getElementById('liveUpstream').value=d.upstream||'';
+  }).catch(function(e){ document.getElementById('liveMsg').textContent='直播源读取失败：'+e.message; });
+}
+document.getElementById('liveSave').addEventListener('click',function(){
+  var name=document.getElementById('liveName').value.trim();
+  var upstream=document.getElementById('liveUpstream').value.trim();
+  var msg=document.getElementById('liveMsg');
+  if(!upstream){ msg.textContent='先填直播列表地址'; return; }
+  msg.textContent='保存中…';
+  api('/api/admin/live',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:name,upstream:upstream})}).then(function(){
+    msg.textContent='已保存，播放器重新导入订阅后直播更新。'; showOk('直播源已保存');
+  }).catch(function(e){ msg.textContent='保存失败：'+e.message; showErr(e.message); });
+});
 document.getElementById('logoutBtn').addEventListener('click',function(){
   fetch('/api/auth/logout',{method:'POST'}).then(function(){ location.href='/login'; });
 });
@@ -2630,7 +2785,7 @@ function loadAll(){
     var lines=(d.logs||[]).map(function(l){ return '#'+l.id+' 来源'+l.source_id+' '+l.status+' 拉取'+l.fetched+' 入库'+l.upserted+' 页数'+l.pages+' '+(l.finished_at||'')+(l.error?' | '+l.error:''); });
     document.getElementById('logs').textContent=lines.length?lines.join(String.fromCharCode(10)):'暂无日志';
   }).catch(function(){});
-  loadSub();
+  loadSub(); loadLive();
 }
 document.getElementById('reload').addEventListener('click',loadAll);
 document.getElementById('syncAll').addEventListener('click',function(){
@@ -2800,6 +2955,14 @@ async function handleRequest(req, env, ctx) {
     return html(adminPage());
   }
 
+  if ((path === "/config.json" || path === "/live.txt" || path === "/live.m3u") && (method === "GET" || method === "HEAD")) {
+    const auth = await cmsAuth(env, req, url);
+    if (!auth.ok) return json({ code: 0, msg: auth.msg, list: [] }, auth.status);
+    try {
+      if (path === "/config.json") return await handleConfig(env, req, url);
+      return await handleLive(env, req, url, ctx);
+    } catch (e) { return json({ error: (e && e.message) || String(e) }, 500); }
+  }
   if ((path === "/m3u8" || path === "/m3u8/play.m3u8") && (method === "GET" || method === "HEAD")) {
     try { return await handleM3u8(env, req, url, ctx); } catch { return json({ error: "m3u8 failed" }, 500); }
   }
