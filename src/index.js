@@ -2815,9 +2815,9 @@ export default {
       try {
         requireDb(env);
         // D1 止血（2026-12-19 Lin：没看一集就要打满）：闲时接近零读。
-        // 采集+网页维护 6 小时一轮，播放检测一天一次；其余轮次直接返回不查库。
+        // 采集+网页维护 12 小时一轮（2026-12-19 Lin 定），播放检测一天一次；其余轮次直接返回不查库。
         const slot = Math.floor((event && event.scheduledTime ? event.scheduledTime : Date.now()) / (30 * 60 * 1000));
-        if (slot % 12 === 0) { await syncCronBatch(env); await runWebMaintenance(env); }
+        if (slot % 24 === 0) { await syncCronBatch(env); await runWebMaintenance(env); }
         if (slot % 48 === 24) await runPlayChecks(env, 20);
       } catch (e) {
         console.error("zxys-collect scheduled sync failed", e && e.message ? e.message : e);
