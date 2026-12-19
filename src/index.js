@@ -247,7 +247,7 @@ async function cmsAuth(env, req, url) {
   if (!tk) return { ok: false, status: 401, msg: "未授权：请在导入地址后带个人订阅令牌 ?tk=…（后台「我的订阅」里生成）" };
   // D1 省读：订阅令牌哈希 isolate 缓存 10 分钟（2026-12-18 D1 当日读额度被打满的教训）
   let rec = null;
-  if (subHashCache.value && Date.now() - subHashCache.at < 600000) rec = { value: subHashCache.value };
+  if (subHashCache.value && Date.now() - subHashCache.at < 3600000) rec = { value: subHashCache.value };
   else {
     rec = await getSubRecord(env);
     if (rec && rec.value) subHashCache = { at: Date.now(), value: rec.value };
@@ -620,7 +620,7 @@ async function queryList(env, sp, opts = {}) {
   try {
     if (qOffset === 0 && rows.length < qLimit) {
       total = rows.length; // 第一页没装满，不用 COUNT 全表扫
-    } else if (cachedCount && Date.now() - cachedCount.at < 1800000) {
+    } else if (cachedCount && Date.now() - cachedCount.at < 21600000) {
       total = cachedCount.total;
     } else {
       const totalRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items" + where).bind(...binds).first();
@@ -643,7 +643,7 @@ async function queryMergedList(env, sp) {
   // D1 省读：同一列表 45 秒内直接回 isolate 缓存（App 首页反复打开不重复扫库）
   const cacheKey = [...sp.entries()].filter(([k]) => k !== "tk" && k !== "token").sort().map(([k, v]) => k + "=" + v).join("&");
   const hitCache = mergedListCache.get(cacheKey);
-  if (hitCache && Date.now() - hitCache.at < 900000) return hitCache.value;
+  if (hitCache && Date.now() - hitCache.at < 3600000) return hitCache.value;
   const value = await queryMergedListFresh(env, sp);
   if (mergedListCache.size > 60) mergedListCache.clear();
   mergedListCache.set(cacheKey, { at: Date.now(), value });
@@ -708,7 +708,7 @@ async function queryMergedListFresh(env, sp) {
 let classesCache = { at: 0, cls: null };
 async function queryClasses(env) {
   requireDb(env);
-  if (classesCache.cls && Date.now() - classesCache.at < 3600000) return classesCache.cls;
+  if (classesCache.cls && Date.now() - classesCache.at < 21600000) return classesCache.cls;
   const res = await env.DB.prepare(
     "SELECT category, COUNT(*) AS c FROM items WHERE category <> '' AND play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND NOT " + UNUSABLE_SQL + " GROUP BY category"
   ).all();
@@ -2777,8 +2777,8 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v3?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
-    const cmsCacheable = !url.searchParams.get("wd"); // 搜索不走 Cache API（死线排序不能滞后），靠 isolate 合并缓存 15 分钟
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v4?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
       if (hit) return hit;
@@ -2787,7 +2787,7 @@ async function handleRequest(req, env, ctx) {
       const res = await handleCms(env, url, ctx);
       if (res.status === 200) {
         const ac = (url.searchParams.get("ac") || "").toLowerCase();
-        const ttl = 1800; // 列表/详情 Cache API 30 分钟
+        const ttl = url.searchParams.get("wd") ? 1800 : (ac === "detail" ? 7200 : 21600);
         const body = await res.text();
         let cacheable = false;
         try { cacheable = cmsCacheable && JSON.parse(body).code === 1; } catch {}
@@ -2814,9 +2814,11 @@ export default {
     const run = (async () => {
       try {
         requireDb(env);
-        await syncCronBatch(env);
-        await runWebMaintenance(env);
-        await runPlayChecks(env, 20);
+        // D1 止血（2026-12-19 Lin：没看一集就要打满）：闲时接近零读。
+        // 采集+网页维护 6 小时一轮，播放检测一天一次；其余轮次直接返回不查库。
+        const slot = Math.floor((event && event.scheduledTime ? event.scheduledTime : Date.now()) / (30 * 60 * 1000));
+        if (slot % 12 === 0) { await syncCronBatch(env); await runWebMaintenance(env); }
+        if (slot % 48 === 24) await runPlayChecks(env, 20);
       } catch (e) {
         console.error("zxys-collect scheduled sync failed", e && e.message ? e.message : e);
       }
