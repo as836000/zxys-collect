@@ -1,0 +1,24 @@
+{
+  "name": "zxys-collect",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Workers + D1 影视目录与网页公开资料采集管理系统",
+  "scripts": {
+    "dev": "wrangler dev --local --port 8787",
+    "dry-run": "wrangler deploy --dry-run --outdir dist-test",
+    "mock": "node test/mock-upstream.mjs",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "test": "node --check src/index.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_TOKEN": {
+        "description": "后台管理口令，自己起一个长的，登录后台用"
+      }
+    }
+  }
+}
