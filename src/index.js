@@ -679,8 +679,16 @@ function yearFilter() {
 }
 function classFilters(cls) {
   const out = {};
-  for (const c of cls || []) out[String(c.type_id)] = [yearFilter()];
+  for (const c of cls || []) if (!yearFromClassId(c.type_id)) out[String(c.type_id)] = [yearFilter()];
   return out;
+}
+// 年份也作为分类项输出（2026-12-22 Lin 截图：播放器不渲染 filters，分类行里没有年份）。
+// type_id = 10000 + 年份（如 12026），与 10 大类数字 id（1~10）不冲突；壳点年份分类以 t=12026 回传。
+const YEAR_CLASS_BASE = 10000;
+function yearFromClassId(t) {
+  const n = parseInt(t, 10);
+  if (!/^\d+$/.test(String(t).trim()) || n < YEAR_CLASS_BASE + 1900 || n > YEAR_CLASS_BASE + 2099) return 0;
+  return n - YEAR_CLASS_BASE;
 }
 // 年份参数三路：year=2025 直填 / f={"year":"2025"}（OK影视 type1 筛选回传）/ extend 同款 JSON
 function yearParam(sp) {
@@ -895,7 +903,9 @@ function buildWhere(sp, excludeIds, playableOnly) {
   }
   const t = (sp.get("t") || sp.get("type") || "").trim();
   if (t) {
-    if (CATEGORY_ORDER.includes(t)) { conds.push("category = ?"); binds.push(t); }
+    const classYear = yearFromClassId(t) || (/^(19|20)\d{2}年?$/.test(t) ? parseInt(t, 10) : 0);
+    if (classYear) { conds.push(YEAR_SQL + " = ?"); binds.push(classYear); }
+    else if (CATEGORY_ORDER.includes(t)) { conds.push("category = ?"); binds.push(t); }
     else if (categoryById(t) && /^\d+$/.test(t)) { conds.push("category = ?"); binds.push(categoryById(t)); }
     else { conds.push("(type_id = ? OR type_name = ?)"); binds.push(t, t); }
   }
@@ -1041,6 +1051,18 @@ async function queryClasses(env) {
   const counts = new Map((res.results || []).map((r) => [r.category, r.c]));
   const cls = CATEGORY_ORDER.filter((c) => counts.get(c) > 0)
     .map((c) => ({ type_id: categoryId(c), type_name: c, type_pid: 0, type_count: counts.get(c), filters: [yearFilter()] }));
+  // 近年年份分类接在大类后面（分类行直接能选，不靠 filters 渲染）；计数查询与分类同条件、
+  // 结果随 classesCache 缓存 6 小时，走 0014 能播年份部分索引，不增 D1 读量级。
+  try {
+    const yres = await env.DB.prepare(
+      "SELECT " + YEAR_SQL + " AS y, COUNT(*) AS c FROM items WHERE play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND NOT " + UNUSABLE_SQL + " GROUP BY y"
+    ).all();
+    const ycounts = new Map((yres.results || []).map((r) => [Number(r.y), r.c]));
+    const maxY = new Date().getUTCFullYear() + 1;
+    for (let y = maxY; y >= maxY - 9; y--) {
+      if (ycounts.get(y) > 0) cls.push({ type_id: YEAR_CLASS_BASE + y, type_name: String(y), type_pid: 0, type_count: ycounts.get(y), filters: [] });
+    }
+  } catch {}
   classesCache = { at: Date.now(), cls };
   return cls;
 }
@@ -3665,7 +3687,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v29" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v30" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
