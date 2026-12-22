@@ -667,6 +667,32 @@ function hasUsableLine(r) {
 // SQL 版「只有量子死线」判定（play_from 恰为量子两线且未探活通过）
 const UNUSABLE_SQL = "(play_from IN ('liangzi$$$lzm3u8','lzm3u8','liangzi') AND NOT (checked_at IS NOT NULL AND COALESCE(check_fails,0)=0 AND COALESCE(check_status,'')<>'dead' AND checked_at > datetime('now','-7 days')))";
 const RANK_ORDER_SQL = "(COALESCE(check_status,'')='dead' OR " + UNUSABLE_SQL + ") ASC, (COALESCE(check_fails,0)>0) ASC, (play_url='') ASC";
+// 年份数值化：year 是文本（可能带后缀/为空），只认 19xx/20xx 开头，其余记 0 排最后。
+// 表达式须与迁移 0014 的部分索引逐字一致，首页排序才走索引不扫全表（D1 省读）。
+const YEAR_SQL = "(CASE WHEN substr(trim(year),1,2) IN ('19','20') AND substr(trim(year),3,2) GLOB '[0-9][0-9]' THEN CAST(substr(trim(year),1,4) AS INTEGER) ELSE 0 END)";
+// 年份筛选选项（壳认的 filters 格式：class[].filters + 顶层 filters[type_id]，选中后 type1 壳以 f={"year":"2025"} 回传）
+function yearFilter() {
+  const maxY = new Date().getUTCFullYear() + 1;
+  const value = [{ n: "全部", v: "" }];
+  for (let y = maxY; y >= 2010; y--) value.push({ n: String(y), v: String(y) });
+  return { key: "year", name: "年份", init: "", value };
+}
+function classFilters(cls) {
+  const out = {};
+  for (const c of cls || []) out[String(c.type_id)] = [yearFilter()];
+  return out;
+}
+// 年份参数三路：year=2025 直填 / f={"year":"2025"}（OK影视 type1 筛选回传）/ extend 同款 JSON
+function yearParam(sp) {
+  const direct = extractYear(sp.get("year") || "");
+  if (direct) return direct;
+  for (const k of ["f", "extend"]) {
+    const raw = (sp.get(k) || "").trim();
+    if (!raw || raw[0] !== "{") continue;
+    try { const y = extractYear(JSON.parse(raw).year || ""); if (y) return y; } catch {}
+  }
+  return "";
+}
 // 能播优先：dead/量子死线最后、嫌疑(check_fails>0)次之、无播放地址再后
 function playRank(r) {
   if (!r) return 9;
@@ -873,8 +899,8 @@ function buildWhere(sp, excludeIds, playableOnly) {
     else if (categoryById(t) && /^\d+$/.test(t)) { conds.push("category = ?"); binds.push(categoryById(t)); }
     else { conds.push("(type_id = ? OR type_name = ?)"); binds.push(t, t); }
   }
-  const year = (sp.get("year") || "").trim();
-  if (year) { conds.push("year = ?"); binds.push(year); }
+  const year = yearParam(sp);
+  if (year) { conds.push(YEAR_SQL + " = ?"); binds.push(parseInt(year, 10)); }
   const area = (sp.get("area") || "").trim();
   if (area) { conds.push("area = ?"); binds.push(area); }
   const lang = (sp.get("lang") || "").trim();
@@ -900,7 +926,7 @@ async function queryList(env, sp, opts = {}) {
   const wdQ = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   const rowsRes = await env.DB.prepare(
     "SELECT " + ITEM_LIST_COLS + " FROM items" + where +
-    " ORDER BY " + (wdQ ? "(title = ?) DESC, (title LIKE ?) DESC, " + RANK_ORDER_SQL + ", " : (opts.playableOnly ? "" : RANK_ORDER_SQL + ", ")) + "updated_at DESC, id DESC LIMIT ? OFFSET ?"
+    " ORDER BY " + (wdQ ? "(title = ?) DESC, (title LIKE ?) DESC, " + RANK_ORDER_SQL + ", " : (opts.yearOrder ? YEAR_SQL + " DESC, " : (opts.playableOnly ? "" : RANK_ORDER_SQL + ", "))) + "updated_at DESC, id DESC LIMIT ? OFFSET ?"
   ).bind(...binds, ...(wdQ ? [wdQ, wdQ + "%"] : []), qLimit, qOffset).all();
   const rows = (rowsRes.results || []).filter((r) => !isAdultItem(r));
   let total;
@@ -943,8 +969,17 @@ async function queryMergedListFresh(env, sp) {
   const page = clampInt(sp.get("pg") || sp.get("page"), 1, 1, 100000);
   const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   const hasFilter = !!((sp.get("t") || sp.get("type") || "").trim() || (sp.get("area") || "").trim() || (sp.get("lang") || "").trim() || clampInt(sp.get("source_id") || sp.get("source"), 0, 0, 2147483647) > 0);
-  const yearFilter = (sp.get("year") || "").trim();
+  const yearFilter = yearParam(sp);
   try {
+    // 首页（无搜索无分类筛选，可带年份筛选）：严格按年份倒序分页，年份缺失排最后，
+    // 同年能播优先+更新时间；网页资料只做海报等补全，不再插队打乱年份顺序。
+    // 分类页（hasFilter）与搜索（wd）保持原排序，不被年份打乱。
+    if (!wd && !hasFilter) {
+      const q = await queryList(env, sp, { playableOnly: true, yearOrder: true });
+      const cands = await queryWebForRows(env, q.rows);
+      const vods = q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false));
+      return { page, pagecount: q.pagecount, limit, total: q.total, list: vods };
+    }
     if (hasFilter) {
       const q = await queryList(env, sp, { playableOnly: !wd });
       const cands = await queryWebForRows(env, q.rows);
@@ -992,7 +1027,7 @@ async function queryMergedListFresh(env, sp) {
     };
   } catch (e) {
     // 合并补全失败（D1 过载等）降级为纯 items 列表，绝不整请求 500
-    const q = await queryList(env, sp);
+    const q = await queryList(env, sp, { playableOnly: !wd, yearOrder: !wd && !hasFilter });
     return { page, pagecount: q.pagecount, limit, total: q.total, list: q.rows.map((r) => toVod(r, false)) };
   }
 }
@@ -1005,7 +1040,7 @@ async function queryClasses(env) {
   ).all();
   const counts = new Map((res.results || []).map((r) => [r.category, r.c]));
   const cls = CATEGORY_ORDER.filter((c) => counts.get(c) > 0)
-    .map((c) => ({ type_id: categoryId(c), type_name: c, type_pid: 0, type_count: counts.get(c) }));
+    .map((c) => ({ type_id: categoryId(c), type_name: c, type_pid: 0, type_count: counts.get(c), filters: [yearFilter()] }));
   classesCache = { at: Date.now(), cls };
   return cls;
 }
@@ -1441,12 +1476,12 @@ async function handleCms(env, url, ctx) {
     let cls = [];
     try { cls = await queryClasses(env); } catch { cls = classesCache.cls || []; }
     const q = await queryMergedList(env, sp);
-    return cmsRespond(url, { code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, class: cls, list: q.list });
+    return cmsRespond(url, { code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, class: cls, filters: classFilters(cls), list: q.list });
   }
   const q = await queryMergedList(env, sp);
   let cls2 = [];
   try { cls2 = await queryClasses(env); } catch { cls2 = classesCache.cls || []; }
-  return cmsRespond(url, { code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, class: cls2, list: q.list });
+  return cmsRespond(url, { code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, class: cls2, filters: classFilters(cls2), list: q.list });
 }
 
 // ---------- 采集 SSRF/allowlist 防护：只拉管理员在后台配置过的源，访客无任何输入口 ----------
@@ -3630,7 +3665,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v28" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v29" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
