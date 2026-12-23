@@ -502,6 +502,8 @@ async function handleLive(env, req, url, ctx) {
   try { const put = caches.default.put(cacheKey, out.clone()); if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put; } catch {}
   return out;
 }
+// 六个平台的 flag 名（英文/中文都认，壳按 flag 匹配解析线路）
+const PLATFORM_PARSE_FLAGS = ['qiyi', 'iqiyi', '爱奇艺', 'qq', '腾讯', 'youku', '优酷', 'mgtv', '芒果', 'acfun', 'bilibili', '哔哩'];
 async function handleConfig(env, req, url) {
   const cfg = await getLiveConfig(env);
   const tk = (url.searchParams.get('tk') || url.searchParams.get('token') || '').trim();
@@ -509,7 +511,13 @@ async function handleConfig(env, req, url) {
   return json({
     sites: [{ key: 'zxys-collect', name: SITE_NAME, type: 1, api: url.origin + '/api.php/provide/vod/' + q, searchable: 1, quickSearch: 1, filterable: 1, changeable: 1 }],
     lives: [{ name: cfg.name || DEFAULT_LIVE_NAME, type: 0, url: url.origin + '/live.txt' + q, playerType: 1 }],
-    parses: [], flags: [], rules: [], doh: [], ads: [],
+    // 解析线路放服务端维护（2026-12-23 Lin 定，学 OK：线路在配置里，换线不用发版），
+    // 专门解析六个平台网站（爱奇艺/腾讯/优酷/芒果/AcFun/B站）的网页播放链接。
+    // 原默认五条 sharpnav 线路实测大半已死：jx.xmflv.com、jx.hls.one 已关站，
+    // jx.xmflv.cc 连不上，已删；jx.nnxv.cn 我方出口 403 未验证，不放。
+    // 目前只有 789jiexi 活着（爱奇艺/优酷真实集链接都回播放器页）。以后换线只改这里。
+    parses: [{ name: '解析 789jiexi', type: 0, url: 'https://jx.789jiexi.com/?url=', ext: { flag: PLATFORM_PARSE_FLAGS } }],
+    flags: PLATFORM_PARSE_FLAGS, rules: [], doh: [], ads: [],
   });
 }
 
