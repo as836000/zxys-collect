@@ -1765,10 +1765,10 @@ async function searchUpstream(env, wd) {
   if (!wd || ADULT_BLOCK_RE.test(wd)) return;
   // 同词 5 分钟内不重复问上游/重复入库（省 D1 写与上游请求）
   const lastAt = upstreamSearchCache.get(wd) || 0;
-  if (Date.now() - lastAt < 1800000) return;
+  if (Date.now() - lastAt < 7200000) return; // D1降读：同词上游现搜30分→2小时
   upstreamSearchCache.set(wd, Date.now());
   const alias = isChunwanWd(wd) && wd !== "春节联欢晚会" ? "春节联欢晚会" : "";
-  if (alias && Date.now() - (upstreamSearchCache.get(alias) || 0) >= 1800000) {
+  if (alias && Date.now() - (upstreamSearchCache.get(alias) || 0) >= 7200000) {
     upstreamSearchCache.set(alias, Date.now());
     try { await searchUpstream(env, alias); } catch {}
   }
@@ -2898,8 +2898,8 @@ async function autoCollectWebOnSearch(env, ctx, keyword) {
       ? [kw, '历年春晚合集'] : [kw];
     for (const k of kws) {
       try {
-        // 网盘分享死得快：TG 网盘源同词 6 小时就重采换新分享，其余源仍 24 小时守额度
-        const win = (src.site_key === 'telegram' || src.site_key === 'wpzsou') ? '-6 hours' : '-24 hours';
+        // 网盘分享死得快：TG/智搜同词 12 小时重采换新分享（2026-12-23 D1降读由6小时放宽），其余源仍 24 小时守额度
+        const win = (src.site_key === 'telegram' || src.site_key === 'wpzsou') ? '-12 hours' : '-24 hours';
         const payload = JSON.stringify({ keyword: k });
         const recent = await env.DB.prepare(
           "SELECT id FROM collection_tasks WHERE source_id=? AND task_type='search' AND payload=? AND created_at > datetime('now',?) LIMIT 1"
@@ -4018,7 +4018,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v30" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v31" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
@@ -4037,7 +4037,7 @@ async function handleRequest(req, env, ctx) {
       const res = await handleCms(env, url, ctx);
       if (res.status === 200) {
         const ac = (url.searchParams.get("ac") || "").toLowerCase();
-        const ttl = url.searchParams.get("wd") ? 1800 : (ac === "detail" ? 300 : 21600); // 详情只缓存5分钟：搜索后异步采集的新线（网盘）别被旧缓存挡住（2026-12-20 流浪地球2 实证，各机房缓存不一致）
+        const ttl = url.searchParams.get("wd") ? 3600 : (ac === "detail" ? 600 : 21600); // D1降读2026-12-23：搜索缓存30分→1小时、详情5→10分钟（降级详情不缓存，新线最多晚10分钟）：搜索后异步采集的新线（网盘）别被旧缓存挡住（2026-12-20 流浪地球2 实证，各机房缓存不一致）
         const body = await res.text();
         let cacheable = false;
         const ctype = res.headers.get("Content-Type") || "application/json; charset=utf-8";
