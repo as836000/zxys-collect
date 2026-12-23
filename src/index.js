@@ -1022,7 +1022,16 @@ async function queryMergedListFresh(env, sp) {
     let cands = await queryWebCandidates(env, wd, limit + 10);
     if (yearFilter) cands = cands.filter((w) => extractYear(w.year) === yearFilter);
     const chunwanYear = (wd.match(/^(19|20)(\d{2})年?春晚$/) || [])[0] ? wd.slice(0, 4) : "";
-    if (chunwanYear) cands = cands.filter((w) => extractYear(w.year) === chunwanYear || str(w.title).includes(chunwanYear));
+    if (chunwanYear) {
+      cands = cands.filter((w) => extractYear(w.year) === chunwanYear || str(w.title).includes(chunwanYear) || /历年春晚合集/.test(str(w.title)));
+      // 2018/1989/1987 上游无锚点条目：搜年份春晚也出历年合集卡（合集含1983-2023整场）
+      if (!cands.some((w) => /历年春晚合集/.test(str(w.title)))) {
+        try {
+          const hj = await env.DB.prepare("SELECT " + WEB_COLS + " FROM web_items WHERE title LIKE '%历年春晚合集%' AND play_url <> '' ORDER BY updated_at DESC LIMIT 1").all();
+          cands = [...(hj.results || []), ...cands];
+        } catch {}
+      }
+    }
     const matchMap = await batchMatchWebItems(env, cands);
     const front = [], frontItemIds = [], seenWeb = new Set(), seenItem = new Set();
     for (const w of cands) {
@@ -1034,8 +1043,8 @@ async function queryMergedListFresh(env, sp) {
       // 首页（无关键词）网页卡必须已匹配到能播条目；未匹配/暂无播放源只在搜索里出
       if (!wd && (!matched || !matched.has_play || matched.check_status === "dead")) { seenWeb.add(key); continue; }
       if (wd && matched && playRank(matched) >= 2) { seenWeb.add(key); continue; }
-      // 搜春晚：网页卡只留央视历年（2023/2022 靠网盘线），地方春晚/合集卡不插队占第一页
-      if (isChunwanWd(wd) && !/中央(广播电视总台|电视台)春节联欢晚会/.test(str(w.title)) && !(matched && /中央(广播电视总台|电视台)春节联欢晚会/.test(str(matched.title)))) { seenWeb.add(key); continue; }
+      // 搜春晚：网页卡只留央视历年+历年春晚合集（缺年靠合集网盘线补），地方春晚不插队占第一页
+      if (isChunwanWd(wd) && !/历年春晚合集/.test(str(w.title)) && !/中央(广播电视总台|电视台)春节联欢晚会/.test(str(w.title)) && !(matched && /中央(广播电视总台|电视台)春节联欢晚会/.test(str(matched.title)))) { seenWeb.add(key); continue; }
       if (matched) {
         if (seenItem.has(matched.id)) { seenWeb.add(key); continue; }
         seenItem.add(matched.id);
@@ -1201,7 +1210,7 @@ async function rewriteVodPlayUrls(env, origin, vod, ctx) {
       const i = ep.indexOf("$"); return i < 0 ? "" : ep.slice(i + 1).trim();
     })).filter((raw) => PAN_SHARE_RE.test(raw)))];
     await Promise.all(shares.map(async (raw) => {
-      const files = await raceTimeout(panListFiles(env, raw), 1200, null);
+      const files = await raceTimeout(panListFiles(env, raw), 3500, null);
       panFiles.set(raw, files);
       if (!files || !files.length) vod._degraded = 1;
       // 只对临时失败后台预热；死分享/空目录不再反复打（新帖新链接自动恢复）
@@ -1769,12 +1778,14 @@ async function searchUpstream(env, wd) {
   for (let i = 0; i < sources.length; i += 4) {
     const batch = sources.slice(i, i + 4);
     await Promise.allSettled(batch.map(async (source) => {
-      // 正剧常不在上游搜索第 1 页（如意搜《狂飙》正剧在第 2 页）：没搜到同名正剧就翻页，最多 3 页
-      for (let pg = 1; pg <= 3; pg++) {
+      // 正剧常不在上游搜索第 1 页（如意搜《狂飙》正剧在第 2 页）：没搜到同名正剧就翻页，最多 3 页；
+      // 春晚例外翻 6 页不早停：如意 1983/1984/1985/1990/1994/2008 央视春晚在第 4 页（2026-12-23 实查）
+      const maxPg = isChunwanWd(wd) ? 6 : 3;
+      for (let pg = 1; pg <= maxPg; pg++) {
         const data = await fetchUpstreamJson(buildUpstreamSearchUrl(source, wd, pg), env, { timeoutMs: 10000, attempts: 1 });
         const items = extractList(data).map(normalizeItem).filter((x) => x && x.source_vod_id !== "" && x.title && !isAdultItem(x) && matchesKeyword(x, wd)).slice(0, 50);
         if (items.length) await upsertItemsMerged(env, source.id, items);
-        if (items.some((x) => titlesMatch(x.title, wd))) break;
+        if (!isChunwanWd(wd) && items.some((x) => titlesMatch(x.title, wd))) break;
         if (pg >= extractPagecount(data)) break;
       }
     }));
@@ -1824,7 +1835,14 @@ async function resolveWebDetail(env, webId, ctx, origin) {
   }
   const webVod = toWebVod(w, true);
   const cands = await queryWebForRows(env, [{ title: w.title }]);
-  await appendWebPlayLines(env, webVod, [w, ...(cands || []).filter((x) => x.id !== w.id && titlesMatch(w.title, x.title) && yearsCompatible(w.year, x.year))], ctx, origin);
+  const lineCands = [w, ...(cands || []).filter((x) => x.id !== w.id && titlesMatch(w.title, x.title) && yearsCompatible(w.year, x.year))];
+  if (/中央(广播电视总台|电视台)春节联欢晚会/.test(w.title || "")) {
+    try {
+      const hj = await env.DB.prepare("SELECT " + WEB_COLS + " FROM web_items WHERE title LIKE '%历年春晚合集%' AND play_url <> '' ORDER BY updated_at DESC LIMIT 2").all();
+      for (const x of (hj.results || [])) if (!lineCands.some((y) => y.id === x.id)) lineCands.push(x);
+    } catch {}
+  }
+  await appendWebPlayLines(env, webVod, lineCands, ctx, origin);
   return webVod;
 }
 // 详情合并同片其他源的线路：播放器点开一条就能在详情里换到能播的线，不用退回搜索换条目。
@@ -1905,7 +1923,14 @@ async function resolveDetail(env, idsParam, ctx, origin) {
       if (!webCands) webCands = await queryWebForRows(env, [row]);
       const vod = toVod(enrichRowWithWeb(row, webCands), true);
       await mergeSameTitleLines(env, row, vod);
-      await appendWebPlayLines(env, vod, (webCands || []).filter((w) => titlesMatch(row.title, w.title) && yearsCompatible(row.year, w.year)), ctx, origin);
+      const lineCands = (webCands || []).filter((w) => titlesMatch(row.title, w.title) && yearsCompatible(row.year, w.year));
+      if (/中央(广播电视总台|电视台)春节联欢晚会/.test(row.title || "")) {
+        try {
+          const hj = await env.DB.prepare("SELECT " + WEB_COLS + " FROM web_items WHERE title LIKE '%历年春晚合集%' AND play_url <> '' ORDER BY updated_at DESC LIMIT 2").all();
+          for (const w of (hj.results || [])) if (!lineCands.some((x) => x.id === w.id)) lineCands.push(w);
+        } catch {}
+      }
+      await appendWebPlayLines(env, vod, lineCands, ctx, origin);
       if (!vod.vod_play_url) {
         // 只有量子死线：现搜上游补如意条目再合并线路
         try { const p = searchUpstream(env, coreTitle(row.title)); if (ctx && ctx.waitUntil) ctx.waitUntil(p.catch(() => {})); await raceTimeout(p, 5000, null); await mergeSameTitleLines(env, row, vod); } catch {}
@@ -2573,18 +2598,21 @@ const eps = [];
 for (const v of list) {
 const title = stripTags(v.title || "").trim();
 if (!title ||!v.bvid || UGC_JUNK_RE.test(title) || ADULT_BLOCK_RE.test(title + " " + str(v.description))) continue;
-if (!title.includes(keyword) &&!titlesMatch(title, keyword)) continue;
+const cwY = (keyword.match(/^(19|20)(\d{2})年?春晚$/) || [])[0] ? keyword.slice(0, 4) : "";
+const cwHit = cwY && title.includes(cwY) && /(春晚|春节联欢晚会)/.test(title);
+if (!title.includes(keyword) &&!titlesMatch(title, keyword) &&!cwHit) continue;
 const dur = parseDurationSec(v.duration);
-if (dur < 1200 &&!(titlesMatch(title, keyword) && dur >= 600)) continue;
+if (cwHit ? dur < 1800 : (dur < 1200 &&!(titlesMatch(title, keyword) && dur >= 600))) continue;
 eps.push({ name: cleanEpName(title.replace(keyword, "").replace(/[《》\[\]]/g, " ").trim(), "正片"),
 url: "https://www.bilibili.com/video/" + v.bvid, dur, pic: str(v.pic)});
 if (eps.length >= 8) break;
 }
 if (!eps.length) return [];
-const r = await savePlatformItem(env, source, { title: keyword, eps,
+const cwY2 = (keyword.match(/^(19|20)(\d{2})年?春晚$/) || [])[0] ? keyword.slice(0, 4) : "";
+const r = await savePlatformItem(env, source, { title: cwY2 ? cwY2 + "年中央电视台春节联欢晚会" : keyword, eps,
 canonical: "https://search.bilibili.com/all?keyword=" + encodeURIComponent(keyword),
-image_url: eps[0].pic? "https:" + eps[0].pic.replace(/^https?:/, ""): "",
-description: "B站长视频（UGC 上传，标题含片名且时长较长）", media_type: "", year: "", director: "", actors: "", rating: ""}, taskId);
+image_url: eps[0].pic ? "https:" + eps[0].pic.replace(/^https?:/, "") : "",
+description: "B站长视频（UGC 上传，标题含片名且时长较长）", media_type: "", year: cwY2, director: "", actors: "", rating: "" }, taskId);
 return r? [r]: [];
 }
 async function collectAcfunSearch(env, source, keyword, taskId) {
@@ -2597,18 +2625,21 @@ for (const v of list) {
 const title = stripTags(v.title || "").trim();
 const id = v.id || v.contentId;
 if (!title ||!id || UGC_JUNK_RE.test(title) || ADULT_BLOCK_RE.test(title + " " + str(v.decr))) continue;
-if (!title.includes(keyword) &&!titlesMatch(title, keyword)) continue;
+const cwY = (keyword.match(/^(19|20)(\d{2})年?春晚$/) || [])[0] ? keyword.slice(0, 4) : "";
+const cwHit = cwY && title.includes(cwY) && /(春晚|春节联欢晚会)/.test(title);
+if (!title.includes(keyword) &&!titlesMatch(title, keyword) &&!cwHit) continue;
 const dur = parseDurationSec(v.playDuration);
-if (dur < 600 &&!(titlesMatch(title, keyword) && dur >= 300)) continue;
+if (cwHit ? dur < 1800 : (dur < 600 &&!(titlesMatch(title, keyword) && dur >= 300))) continue;
 eps.push({ name: cleanEpName(title.replace(keyword, "").replace(/[《》\[\]]/g, " ").trim(), "正片"),
 url: "https://www.acfun.cn/v/ac" + id, pic: str(v.coverUrl)});
 if (eps.length >= 8) break;
 }
 if (!eps.length) return [];
-const r = await savePlatformItem(env, source, { title: keyword, eps,
+const cwY2 = (keyword.match(/^(19|20)(\d{2})年?春晚$/) || [])[0] ? keyword.slice(0, 4) : "";
+const r = await savePlatformItem(env, source, { title: cwY2 ? cwY2 + "年中央电视台春节联欢晚会" : keyword, eps,
 canonical: "https://www.acfun.cn/search?keyword=" + encodeURIComponent(keyword),
 image_url: eps[0].pic, description: "AcFun 长视频（UGC 上传，标题含片名且时长较长）",
-media_type: "", year: "", director: "", actors: "", rating: ""}, taskId);
+media_type: "", year: cwY2, director: "", actors: "", rating: "" }, taskId);
 return r? [r]: [];
 }
 async function collectPlatformSearch(env, source, keyword, taskId) {
@@ -2861,17 +2892,22 @@ async function autoCollectWebOnSearch(env, ctx, keyword) {
     ).all();
     sources = res.results || [];
   } catch { return; }
-  const payload = JSON.stringify({ keyword: kw });
   for (const src of sources) {
-    try {
-      // 网盘分享死得快：TG 网盘源同词 6 小时就重采换新分享，其余源仍 24 小时守额度
-      const win = (src.site_key === 'telegram' || src.site_key === 'wpzsou') ? '-6 hours' : '-24 hours';
-      const recent = await env.DB.prepare(
-        "SELECT id FROM collection_tasks WHERE source_id=? AND task_type='search' AND payload=? AND created_at > datetime('now',?) LIMIT 1"
-      ).bind(src.id, payload, win).first();
-      if (recent) continue;
-      await queueWebTask(env, ctx, src.id, "search", { keyword: kw });
-    } catch {}
+    // 搜春晚时网盘源额外采「历年春晚合集」（1983-2023 整场合集，补上游缺的年份）
+    const kws = (isChunwanWd(kw) && (src.site_key === 'telegram' || src.site_key === 'wpzsou') && kw !== '历年春晚合集')
+      ? [kw, '历年春晚合集'] : [kw];
+    for (const k of kws) {
+      try {
+        // 网盘分享死得快：TG 网盘源同词 6 小时就重采换新分享，其余源仍 24 小时守额度
+        const win = (src.site_key === 'telegram' || src.site_key === 'wpzsou') ? '-6 hours' : '-24 hours';
+        const payload = JSON.stringify({ keyword: k });
+        const recent = await env.DB.prepare(
+          "SELECT id FROM collection_tasks WHERE source_id=? AND task_type='search' AND payload=? AND created_at > datetime('now',?) LIMIT 1"
+        ).bind(src.id, payload, win).first();
+        if (recent) continue;
+        await queueWebTask(env, ctx, src.id, "search", { keyword: k });
+      } catch {}
+    }
   }
 }
 async function runWebMaintenance(env) {
