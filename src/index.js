@@ -714,6 +714,17 @@ function sortPlayableFirst(rows) {
   return rows.sort((a, b) => playRank(a) - playRank(b));
 }
 // 搜索同片多源只出一条（能播的已排前，保留第一条；年份不同不合并）
+// 春晚别名：搜「春晚/2025春晚」要能出「2025年中央广播电视总台春节联欢晚会」
+function searchAliasTerms(wd) {
+  const terms = [wd];
+  if (wd && wd.includes("春晚") && !wd.includes("春节联欢晚会")) {
+    terms.push(wd.replace(/春晚/g, "春节联欢晚会"));
+    const m = wd.match(/^(19|20)(\d{2})年?春晚$/);
+    if (m) terms.push("春节联欢晚会"); // 年份靠 year 列再过滤，见 buildWhere
+  }
+  return [...new Set(terms.filter(Boolean))];
+}
+function isChunwanWd(wd) { return !!wd && (wd.includes("春晚") || wd.includes("春节联欢晚会")); }
 // 搜索排序：同名正剧第一、能播的在前、未匹配网页卡和死线条目靠后（网页自动采集会带进一堆同词卡）
 function sortSearchVods(list, wd) {
   const rank = (v) => {
@@ -721,9 +732,11 @@ function sortSearchVods(list, wd) {
     let play = 0;
     if (Number(v.vod_id) >= WEB_ID_OFFSET) play = 2;
     else if (str(v.vod_remarks).includes("暂无可用线路") || str(v.vod_remarks).includes("可能失效")) play = 3;
-    return exact * 10 + play;
+    // 搜春晚时央视历年排最前（地方春晚靠后），能播的央视在死线前面
+    const cctv = isChunwanWd(wd) && /中央(广播电视总台|电视台)春节联欢晚会/.test(v.vod_name || "") ? 0 : 1;
+    return isChunwanWd(wd) ? cctv * 100 + exact * 10 + play : exact * 100 + play;
   };
-  return (list || []).map((v, i) => [rank(v), i, v]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((x) => x[2]);
+  return (list || []).map((v, i) => [rank(v), i, v]).sort((a, b) => a[0] - b[0] || (isChunwanWd(wd) ? (parseInt(b[2].vod_year, 10) || 0) - (parseInt(a[2].vod_year, 10) || 0) : 0) || a[1] - b[1]).map((x) => x[2]);
 }
 function dedupeSearchVods(list) {
   const seen = new Set(), out = [];
@@ -782,9 +795,10 @@ async function queryWebCandidates(env, wd, limit) {
     if (wd) {
       if (ADULT_BLOCK_RE.test(wd)) return [];
       const like = "%" + wd + "%";
+      const extra = searchAliasTerms(wd).slice(1);
       res = await env.DB.prepare(
-        "SELECT " + WEB_COLS + " FROM web_items WHERE (title LIKE ? OR description LIKE ? OR actors LIKE ? OR director LIKE ?) ORDER BY updated_at DESC, id DESC LIMIT ?"
-      ).bind(like, like, like, like, limit).all();
+        "SELECT " + WEB_COLS + " FROM web_items WHERE (title LIKE ? OR description LIKE ? OR actors LIKE ? OR director LIKE ?" + extra.map(() => " OR title LIKE ?").join("") + ") ORDER BY updated_at DESC, id DESC LIMIT ?"
+      ).bind(like, like, like, like, ...extra.map((t) => "%" + t + "%"), limit).all();
     } else {
       res = await env.DB.prepare(
         "SELECT " + WEB_COLS + " FROM web_items ORDER BY updated_at DESC, id DESC LIMIT ?"
@@ -897,9 +911,16 @@ function buildWhere(sp, excludeIds, playableOnly) {
   const conds = [], binds = []; // 成人硬排除在入库侧，输出侧 JS 过滤；SQL 里 10 条 NOT LIKE 会逼全表扫、烧 D1 读额度
   const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   if (wd) {
-    conds.push("(title LIKE ? OR sub_title LIKE ? OR actor LIKE ? OR director LIKE ?)");
-    const like = "%" + wd + "%";
-    binds.push(like, like, like, like);
+    const terms = searchAliasTerms(wd);
+    const ym = wd.match(/^(19|20)(\d{2})年?春晚$/);
+    if (ym) {
+      conds.push("((title LIKE ? OR sub_title LIKE ? OR actor LIKE ? OR director LIKE ?) OR (title LIKE '%春节联欢晚会%' AND " + YEAR_SQL + " = ?))");
+      const like = "%" + wd + "%";
+      binds.push(like, like, like, like, parseInt(ym[1] + ym[2], 10));
+    } else {
+      conds.push("(" + terms.map(() => "(title LIKE ? OR sub_title LIKE ? OR actor LIKE ? OR director LIKE ?)").join(" OR ") + ")");
+      for (const t of terms) { const like = "%" + t + "%"; binds.push(like, like, like, like); }
+    }
   }
   const t = (sp.get("t") || sp.get("type") || "").trim();
   if (t) {
@@ -936,7 +957,7 @@ async function queryList(env, sp, opts = {}) {
   const wdQ = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   const rowsRes = await env.DB.prepare(
     "SELECT " + ITEM_LIST_COLS + " FROM items" + where +
-    " ORDER BY " + (wdQ ? "(title = ?) DESC, (title LIKE ?) DESC, " + RANK_ORDER_SQL + ", " : (opts.yearOrder ? YEAR_SQL + " DESC, " : (opts.playableOnly ? "" : RANK_ORDER_SQL + ", "))) + "updated_at DESC, id DESC LIMIT ? OFFSET ?"
+    " ORDER BY " + (wdQ ? "(title = ?) DESC, (title LIKE ?) DESC, " + (isChunwanWd(wdQ) ? "(title LIKE '%中央%春节联欢晚会%') DESC, " + YEAR_SQL + " DESC, " : "") + RANK_ORDER_SQL + ", " : (opts.yearOrder ? YEAR_SQL + " DESC, " : (opts.playableOnly ? "" : RANK_ORDER_SQL + ", "))) + "updated_at DESC, id DESC LIMIT ? OFFSET ?"
   ).bind(...binds, ...(wdQ ? [wdQ, wdQ + "%"] : []), qLimit, qOffset).all();
   const rows = (rowsRes.results || []).filter((r) => !isAdultItem(r));
   let total;
@@ -1000,6 +1021,8 @@ async function queryMergedListFresh(env, sp) {
     }
     let cands = await queryWebCandidates(env, wd, limit + 10);
     if (yearFilter) cands = cands.filter((w) => extractYear(w.year) === yearFilter);
+    const chunwanYear = (wd.match(/^(19|20)(\d{2})年?春晚$/) || [])[0] ? wd.slice(0, 4) : "";
+    if (chunwanYear) cands = cands.filter((w) => extractYear(w.year) === chunwanYear || str(w.title).includes(chunwanYear));
     const matchMap = await batchMatchWebItems(env, cands);
     const front = [], frontItemIds = [], seenWeb = new Set(), seenItem = new Set();
     for (const w of cands) {
@@ -1011,6 +1034,8 @@ async function queryMergedListFresh(env, sp) {
       // 首页（无关键词）网页卡必须已匹配到能播条目；未匹配/暂无播放源只在搜索里出
       if (!wd && (!matched || !matched.has_play || matched.check_status === "dead")) { seenWeb.add(key); continue; }
       if (wd && matched && playRank(matched) >= 2) { seenWeb.add(key); continue; }
+      // 搜春晚：网页卡只留央视历年（2023/2022 靠网盘线），地方春晚/合集卡不插队占第一页
+      if (isChunwanWd(wd) && !/中央(广播电视总台|电视台)春节联欢晚会/.test(str(w.title)) && !(matched && /中央(广播电视总台|电视台)春节联欢晚会/.test(str(matched.title)))) { seenWeb.add(key); continue; }
       if (matched) {
         if (seenItem.has(matched.id)) { seenWeb.add(key); continue; }
         seenItem.add(matched.id);
@@ -1722,7 +1747,9 @@ function buildUpstreamDetailUrl(source, sourceVodId) {
 }
 function matchesKeyword(it, wd) {
   const hay = [it.title, it.sub_title, it.actor, it.director].join(" ").toLowerCase();
-  return hay.includes(wd.toLowerCase());
+  if (searchAliasTerms(wd).some((t) => hay.includes(t.toLowerCase()))) return true;
+  const ym = wd.match(/^(19|20)(\d{2})年?春晚$/);
+  return !!(ym && hay.includes("春节联欢晚会") && extractYear(it.year) === ym[1] + ym[2]);
 }
 const upstreamSearchCache = new Map();
 async function searchUpstream(env, wd) {
@@ -1731,6 +1758,11 @@ async function searchUpstream(env, wd) {
   const lastAt = upstreamSearchCache.get(wd) || 0;
   if (Date.now() - lastAt < 1800000) return;
   upstreamSearchCache.set(wd, Date.now());
+  const alias = isChunwanWd(wd) && wd !== "春节联欢晚会" ? "春节联欢晚会" : "";
+  if (alias && Date.now() - (upstreamSearchCache.get(alias) || 0) >= 1800000) {
+    upstreamSearchCache.set(alias, Date.now());
+    try { await searchUpstream(env, alias); } catch {}
+  }
   if (upstreamSearchCache.size > 100) upstreamSearchCache.clear();
   let sources = [];
   try { sources = await listSearchableSources(env); } catch { return; }
