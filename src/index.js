@@ -541,6 +541,16 @@ function categoryById(id) {
   return Object.keys(CATEGORY_IDS).find((k) => CATEGORY_IDS[k] === n) || "";
 }
 const CHAOJU_RE = /潮剧|潮汕戏|潮州戏/;
+// 2026-12-24 Lin 定潮剧分类填满：平台上有货（优酷搜潮剧 409 条、爱奇艺有苏六娘等），
+// 但分类页只出 items、平台网页卡不进分类，且经典剧名标题不含「潮剧」字样认不出类。
+const CHAOJU_CLASSICS = ["陈三五娘", "苏六娘", "龙井渡头"];
+function isChaojuSeedWd(kw) { const k = str(kw).trim(); return CHAOJU_RE.test(k) || CHAOJU_CLASSICS.some((c) => k.includes(c)); }
+function isChaojuTitle(title) { const t = str(title); return CHAOJU_RE.test(t) || CHAOJU_CLASSICS.some((c) => t.includes(c)); }
+function isChaojuWebItem(w) {
+  if (!w) return false;
+  if (CHAOJU_RE.test(str(w.media_type)) || isChaojuTitle(w.title)) return true;
+  return CHAOJU_RE.test(str(w.description)) && /^(爱奇艺|腾讯视频|优酷|芒果TV|B站|AcFun)$/.test(str(w.play_from));
+}
 function categoryOf(typeName, title) {
   const t = str(typeName);
   if (/成人|伦理|三级|色情|情色/.test(t)) return "其他"; // 硬排除在入库层，这里绝不映射进大类展示
@@ -559,7 +569,7 @@ function categoryOf(typeName, title) {
 }
 // 存量行 category 是旧映射（潮剧曾落电视剧）：输出时按 type_name/标题再认一次
 function effectiveCategory(row) {
-  if (CHAOJU_RE.test(str(row && row.type_name)) || CHAOJU_RE.test(str(row && row.title))) return "潮剧";
+  if (CHAOJU_RE.test(str(row && row.type_name)) || isChaojuTitle(row && row.title)) return "潮剧";
   return (row && row.category) || categoryOf(row && row.type_name, row && row.title);
 }
 function isHiddenCategoryRow(row) { return effectiveCategory(row) === HIDDEN_CATEGORY; }
@@ -791,8 +801,8 @@ function toWebVod(w, detail) {
     vod_id: String(WEB_ID_OFFSET + Number(w.id)),
     vod_name: w.title || "",
     vod_sub: "",
-    type_id: categoryId(categoryOf(w.media_type || "", w.title)),
-    type_name: categoryOf(w.media_type || "", w.title) === "潮剧" ? "潮剧" : (w.media_type || "网页资料"),
+    type_id: categoryId(isChaojuWebItem(w) ? "潮剧" : categoryOf(w.media_type || "", w.title)),
+    type_name: isChaojuWebItem(w) ? "潮剧" : (w.media_type || "网页资料"),
     vod_pic: w.image_url || "",
     vod_remarks: rating ? "评分" + rating : "",
     vod_year: extractYear(w.year),
@@ -931,6 +941,28 @@ function enrichRowWithWeb(row, webCandidates) {
   hits.sort((a, b) => imageScore(b.image_url) - imageScore(a.image_url));
   return mergeWebIntoRow(row, hits[0]);
 }
+// 潮剧分类页带平台网页卡：只出有播放线、未匹配到 items 的卡（匹配上的由 items 卡出、详情合并平台线，不重复）；
+// 同名多平台去重留最新。查询带 LIKE 扫 web_items（表小）且结果随列表缓存，D1 读克制。
+async function queryChaojuWebCards(env, limit) {
+  try {
+    const classicCond = CHAOJU_CLASSICS.map(() => "title LIKE ?").join(" OR ");
+    const res = await env.DB.prepare(
+      "SELECT " + WEB_COLS + " FROM web_items WHERE play_url <> '' AND COALESCE(matched_vod_id,'') = '' AND (" +
+      "media_type LIKE '%潮剧%' OR media_type LIKE '%潮汕戏%' OR title LIKE '%潮剧%' OR title LIKE '%潮汕戏%' OR title LIKE '%潮州戏%' OR " + classicCond +
+      " OR (description LIKE '%潮剧%' AND play_from IN ('爱奇艺','腾讯视频','优酷','芒果TV','B站','AcFun')))" +
+      " ORDER BY updated_at DESC, id DESC LIMIT ?"
+    ).bind(...CHAOJU_CLASSICS.map((c) => "%" + c + "%"), limit).all();
+    const seen = new Set(), out = [];
+    for (const w of res.results || []) {
+      if (!w.title || isAdultWebMeta(w) || isYoutubeWebItem(w) || !isChaojuWebItem(w)) continue;
+      const p = titleParts(w.title);
+      const key = (p.base || w.title) + "|" + p.season;
+      if (seen.has(key)) continue;
+      seen.add(key); out.push(w);
+    }
+    return out;
+  } catch { return []; }
+}
 function buildWhere(sp, excludeIds, playableOnly) {
   const conds = [], binds = []; // 成人硬排除在入库侧，输出侧 JS 过滤；SQL 里 10 条 NOT LIKE 会逼全表扫、烧 D1 读额度
   const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
@@ -1051,12 +1083,27 @@ async function queryMergedListFresh(env, sp) {
       return { page, pagecount: q.pagecount, limit, total: q.total, list: vods };
     }
     if (hasFilter) {
-      const q = await queryList(env, sp, { playableOnly: !wd });
+      // 潮剧分类：items 之外带上平台网页卡（爱奇艺/优酷等采进来的，点开走 789 解析线）
+      const tParam = (sp.get("t") || sp.get("type") || sp.get("cat") || sp.get("category") || "").trim();
+      const isChaojuCat = !wd && (tParam === "潮剧" || tParam === String(CATEGORY_IDS["潮剧"]));
+      let cards = isChaojuCat ? await queryChaojuWebCards(env, 60) : [];
+      if (cards.length && yearFilter) cards = cards.filter((w) => extractYear(w.year) === yearFilter);
+      const f = Math.min(cards.length, limit);
+      const q = await queryList(env, sp, {
+        playableOnly: !wd,
+        ...(isChaojuCat ? { limit: page === 1 ? Math.max(0, limit - f) : limit, offset: page === 1 ? 0 : (limit - f) + (page - 2) * limit } : {}),
+      });
       const cands = await queryWebForRows(env, q.rows);
       const vods = q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false));
-      const allVods = vods;
+      if (isChaojuCat && cards.length) {
+        const itemKeys = new Set(vods.map((v) => { const p = titleParts(v.vod_name); return (p.base || v.vod_name) + "|" + p.season; }));
+        const front = cards.filter((w) => { const p = titleParts(w.title); return !itemKeys.has((p.base || w.title) + "|" + p.season); })
+          .slice(0, page === 1 ? f : 0).map((w) => toWebVod(w, false));
+        const total2 = q.total + cards.length;
+        return { page, pagecount: limit ? Math.ceil(total2 / limit) : q.pagecount, limit, total: total2, list: [...front, ...vods].slice(0, limit) };
+      }
       const total2 = q.total;
-      return { page, pagecount: limit ? Math.ceil(total2 / limit) : q.pagecount, limit, total: total2, list: wd ? sortSearchVods(dedupeSearchVods(allVods), wd) : vods };
+      return { page, pagecount: limit ? Math.ceil(total2 / limit) : q.pagecount, limit, total: total2, list: wd ? sortSearchVods(dedupeSearchVods(vods), wd) : vods };
     }
     let cands = await queryWebCandidates(env, wd, limit + 10);
     if (yearFilter) cands = cands.filter((w) => extractYear(w.year) === yearFilter);
@@ -1134,6 +1181,15 @@ async function queryClasses(env) {
       counts.set("潮剧", chaoCount);
       if (counts.get("电视剧")) counts.set("电视剧", Math.max(0, counts.get("电视剧") - (chaoCount - already)));
     }
+  } catch {}
+  try { // 潮剧平台网页卡计数（未匹配的，匹配上的已在 items 计数里，不重复）
+    const classicCond = CHAOJU_CLASSICS.map(() => "title LIKE ?").join(" OR ");
+    const wc = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM web_items WHERE play_url <> '' AND COALESCE(matched_vod_id,'') = '' AND (" +
+      "media_type LIKE '%潮剧%' OR title LIKE '%潮剧%' OR title LIKE '%潮汕戏%' OR title LIKE '%潮州戏%' OR " + classicCond +
+      " OR (description LIKE '%潮剧%' AND play_from IN ('爱奇艺','腾讯视频','优酷','芒果TV','B站','AcFun')))"
+    ).bind(...CHAOJU_CLASSICS.map((c) => "%" + c + "%")).first();
+    if (wc && wc.c) counts.set("潮剧", (counts.get("潮剧") || 0) + wc.c);
   } catch {}
   // 潮剧即使暂时 0 条也出分类（Lin 点名要的类，采集到了自动有数）；其余类无条目不出
   const cls = CATEGORY_ORDER.filter((c) => counts.get(c) > 0 || c === "潮剧")
@@ -2541,7 +2597,9 @@ if (![101, 102, 103].includes(Number(t.template))) continue;
 const a = t.albumInfo || {};
 const title = stripTags(a.title || "").trim();
 if (!title ||!siteIds.includes(str(a.siteId))) continue;
-if (!titlesMatch(title, keyword) &&!title.includes(keyword)) continue;
+const chaoSeed = isChaojuSeedWd(keyword);
+const chaoEvidence = CHAOJU_RE.test(title + " " + str(a.introduction) + " " + str(a.channel)) || isChaojuTitle(title);
+if (!titlesMatch(title, keyword) &&!title.includes(keyword) &&!(chaoSeed && chaoEvidence)) continue;
 if (ADULT_BLOCK_RE.test(title + " " + str(a.introduction))) continue;
 const eps = [];
 for (const v of (Array.isArray(a.videos)? a.videos: [])) {
@@ -2555,10 +2613,10 @@ if (!eps.length && /^https:\/\//i.test(pageUrl)) eps.push({ name: "正片", url:
 const people = (x) => x && Array.isArray(x.value)? x.value.map((p) => p && p.title).filter(Boolean).join("、"): "";
 out.push({ title, eps, canonical: eps.length? eps[0].url: "",
 image_url: str(a.img || a.imgH), description: str(a.introduction || a.brief),
-media_type: str(a.channel).split(",")[0], year: (a.year && a.year.value) || a.releaseTime || "",
+media_type: chaoSeed && chaoEvidence ? "潮剧" : str(a.channel).split(",")[0], year: (a.year && a.year.value) || a.releaseTime || "",
 director: people(a.directors), actors: people(a.actors), rating: a.score || "",
 playQipuId: a.playQipuId || a.qipuId || ""});
-if (out.length >= 3) break;
+if (out.length >= (chaoSeed ? 6 : 3)) break;
 }
 return out;
 }
@@ -2597,7 +2655,9 @@ for (const c of comps) {
 const cd = c.commonData || {};
 const title = stripTags((cd.titleDTO && cd.titleDTO.displayName) || "").trim();
 if (!title || Number(cd.hasYouku)!== 1) continue;
-if (!titlesMatch(title, keyword) &&!title.includes(keyword)) continue;
+const chaoSeed = isChaojuSeedWd(keyword);
+const chaoEvidence = CHAOJU_RE.test(title + " " + str(cd.feature) + " " + str(cd.notice)) || isChaojuTitle(title);
+if (!titlesMatch(title, keyword) &&!title.includes(keyword) &&!(chaoSeed && chaoEvidence)) continue;
 if (ADULT_BLOCK_RE.test(title)) continue;
 const epData = (c.componentMap && c.componentMap["1035"] && c.componentMap["1035"].data) || [];
 let eps = epData.filter((e) => e && e.videoId).map((e) => ({
@@ -2613,12 +2673,12 @@ if (/^https:\/\/v\.youku\.com\//i.test(first)) eps = [{ name: total > 1? "第1�
 if (!eps.length) continue;
 const r = await savePlatformItem(env, source, { title, eps, canonical: eps[0].url,
 image_url: str(cd.sourceImg), description: meshHit? meshHit.description: "",
-media_type: str(cd.feature).split("·")[1]? str(cd.feature).split("·")[1].trim(): "",
+media_type: chaoSeed && chaoEvidence ? "潮剧" : (str(cd.feature).split("·")[1]? str(cd.feature).split("·")[1].trim(): ""),
 year: extractYear(cd.feature), director: str(cd.director).replace(/^导演：/, "").trim(),
 actors: str(cd.notice).replace(/^演员：/, "").trim(),
 rating: cd.posterDTO && cd.posterDTO.reputation? cd.posterDTO.reputation: ""}, taskId);
 if (r) { results.push(r); saved++;}
-if (saved >= 2) break;
+if (saved >= (chaoSeed ? 6 : 2)) break;
 }
 if (!results.length) return collectMeshPlatform(env, source, keyword, taskId);
 return results;
@@ -2948,7 +3008,9 @@ async function autoCollectWebOnSearch(env, ctx, keyword) {
   for (const src of sources) {
     // 搜春晚时网盘源额外采「历年春晚合集」（1983-2023 整场合集，补上游缺的年份）
     const kws = (isChunwanWd(kw) && (src.site_key === 'telegram' || src.site_key === 'wpzsou') && kw !== '历年春晚合集')
-      ? [kw, '历年春晚合集'] : [kw];
+      ? [kw, '历年春晚合集']
+      : (kw === '潮剧' && (src.site_key === 'iqiyi' || src.site_key === 'youku'))
+        ? [kw, ...CHAOJU_CLASSICS] : [kw]; // 搜潮剧顺带采经典剧名种子，只扩爱奇艺+优酷两源守 D1
     for (const k of kws) {
       try {
         // 网盘分享死得快：TG/智搜同词 12 小时重采换新分享（2026-12-23 D1降读由6小时放宽），其余源仍 24 小时守额度
@@ -4071,7 +4133,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v32" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v33" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
