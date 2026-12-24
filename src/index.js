@@ -547,7 +547,7 @@ const CHAOJU_CLASSICS = ["陈三五娘", "苏六娘", "龙井渡头"];
 function isChaojuSeedWd(kw) { const k = str(kw).trim(); return CHAOJU_RE.test(k) || CHAOJU_CLASSICS.some((c) => k.includes(c)); }
 function isChaojuTitle(title) { const t = str(title); return CHAOJU_RE.test(t) || CHAOJU_CLASSICS.some((c) => t.includes(c)); }
 function isChaojuWebItem(w) {
-  if (!w) return false;
+  if (!w || /暗潮/.test(str(w.title))) return false; // 「职场暗潮剧」子串误认，排除
   if (CHAOJU_RE.test(str(w.media_type)) || isChaojuTitle(w.title)) return true;
   return CHAOJU_RE.test(str(w.description)) && /^(爱奇艺|腾讯视频|优酷|芒果TV|B站|AcFun)$/.test(str(w.play_from));
 }
@@ -947,7 +947,7 @@ async function queryChaojuWebCards(env, limit) {
   try {
     const classicCond = CHAOJU_CLASSICS.map(() => "title LIKE ?").join(" OR ");
     const res = await env.DB.prepare(
-      "SELECT " + WEB_COLS + " FROM web_items WHERE play_url <> '' AND COALESCE(matched_vod_id,'') = '' AND (" +
+      "SELECT " + WEB_COLS + " FROM web_items WHERE play_url <> '' AND COALESCE(matched_vod_id,'') = '' AND title NOT LIKE '%暗潮%' AND (" +
       "media_type LIKE '%潮剧%' OR media_type LIKE '%潮汕戏%' OR title LIKE '%潮剧%' OR title LIKE '%潮汕戏%' OR title LIKE '%潮州戏%' OR " + classicCond +
       " OR (description LIKE '%潮剧%' AND play_from IN ('爱奇艺','腾讯视频','优酷','芒果TV','B站','AcFun')))" +
       " ORDER BY updated_at DESC, id DESC LIMIT ?"
@@ -1185,7 +1185,7 @@ async function queryClasses(env) {
   try { // 潮剧平台网页卡计数（未匹配的，匹配上的已在 items 计数里，不重复）
     const classicCond = CHAOJU_CLASSICS.map(() => "title LIKE ?").join(" OR ");
     const wc = await env.DB.prepare(
-      "SELECT COUNT(*) AS c FROM web_items WHERE play_url <> '' AND COALESCE(matched_vod_id,'') = '' AND (" +
+      "SELECT COUNT(*) AS c FROM web_items WHERE play_url <> '' AND COALESCE(matched_vod_id,'') = '' AND title NOT LIKE '%暗潮%' AND (" +
       "media_type LIKE '%潮剧%' OR title LIKE '%潮剧%' OR title LIKE '%潮汕戏%' OR title LIKE '%潮州戏%' OR " + classicCond +
       " OR (description LIKE '%潮剧%' AND play_from IN ('爱奇艺','腾讯视频','优酷','芒果TV','B站','AcFun')))"
     ).bind(...CHAOJU_CLASSICS.map((c) => "%" + c + "%")).first();
@@ -2598,7 +2598,7 @@ const a = t.albumInfo || {};
 const title = stripTags(a.title || "").trim();
 if (!title ||!siteIds.includes(str(a.siteId))) continue;
 const chaoSeed = isChaojuSeedWd(keyword);
-const chaoEvidence = CHAOJU_RE.test(title + " " + str(a.introduction) + " " + str(a.channel)) || isChaojuTitle(title);
+const chaoEvidence = !/暗潮/.test(title) && (CHAOJU_RE.test(title + " " + str(a.introduction) + " " + str(a.channel)) || isChaojuTitle(title));
 if (!titlesMatch(title, keyword) &&!title.includes(keyword) &&!(chaoSeed && chaoEvidence)) continue;
 if (ADULT_BLOCK_RE.test(title + " " + str(a.introduction))) continue;
 const eps = [];
@@ -2656,7 +2656,7 @@ const cd = c.commonData || {};
 const title = stripTags((cd.titleDTO && cd.titleDTO.displayName) || "").trim();
 if (!title || Number(cd.hasYouku)!== 1) continue;
 const chaoSeed = isChaojuSeedWd(keyword);
-const chaoEvidence = CHAOJU_RE.test(title + " " + str(cd.feature) + " " + str(cd.notice)) || isChaojuTitle(title);
+const chaoEvidence = !/暗潮/.test(title) && (CHAOJU_RE.test(title + " " + str(cd.feature) + " " + str(cd.notice)) || isChaojuTitle(title));
 if (!titlesMatch(title, keyword) &&!title.includes(keyword) &&!(chaoSeed && chaoEvidence)) continue;
 if (ADULT_BLOCK_RE.test(title)) continue;
 const epData = (c.componentMap && c.componentMap["1035"] && c.componentMap["1035"].data) || [];
@@ -4133,7 +4133,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v33" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v34" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
