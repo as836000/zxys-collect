@@ -528,32 +528,48 @@ async function handleConfig(env, req, url) {
 const WEB_ID_OFFSET = 900000000;
 function compositeId(row) { return row.id ? String(row.id) : row.source_id + ":" + row.source_vod_id; }
 // 分类归一：30+ 种 type_name -> 大类（按 2026-12-18 线上实际分布定），子类型保留在 vod_sub
-const CATEGORY_ORDER = ["电视剧", "电影", "动漫", "综艺", "短剧", "AI漫剧", "电影解说", "体育", "纪录片", "其他"];
-// type_id 输出数字（严格壳按 Int 解析分类 id，中文串会被读成 0）：大类顺序即 id，t 参数数字/中文都认
-function categoryId(name) { const i = CATEGORY_ORDER.indexOf(str(name)); return i >= 0 ? i + 1 : CATEGORY_ORDER.length; }
-function categoryById(id) { const n = parseInt(id, 10); return n >= 1 && n <= CATEGORY_ORDER.length ? CATEGORY_ORDER[n - 1] : ""; }
-function categoryOf(typeName) {
+// 2026-12-24 Lin 定分类：电影第一、电视剧第二，纪录片去掉（不展示，数据不删），新增潮剧。
+const CATEGORY_ORDER = ["电影", "电视剧", "动漫", "综艺", "短剧", "AI漫剧", "电影解说", "体育", "潮剧", "其他"];
+const HIDDEN_CATEGORY = "纪录片"; // 输出层隐藏：分类列表/首页/搜索都不出，已入库数据保留
+// type_id 输出数字（严格壳按 Int 解析分类 id，中文串会被读成 0）；id 沿用旧编号不随顺序变
+// （电视剧=1、电影=2…其他=10，潮剧新编 11，纪录片旧 9 停用），壳缓存的旧 id 不串类。t 参数数字/中文都认
+const CATEGORY_IDS = { "电视剧": 1, "电影": 2, "动漫": 3, "综艺": 4, "短剧": 5, "AI漫剧": 6, "电影解说": 7, "体育": 8, "潮剧": 11, "其他": 10 };
+function categoryId(name) { return CATEGORY_IDS[str(name)] || CATEGORY_IDS["其他"]; }
+function categoryById(id) {
+  const n = parseInt(id, 10);
+  if (n === 9) return HIDDEN_CATEGORY; // 旧纪录片 id：认得出但输出层隐藏，不回落成上游 type_id 匹配
+  return Object.keys(CATEGORY_IDS).find((k) => CATEGORY_IDS[k] === n) || "";
+}
+const CHAOJU_RE = /潮剧|潮汕戏|潮州戏/;
+function categoryOf(typeName, title) {
   const t = str(typeName);
   if (/成人|伦理|三级|色情|情色/.test(t)) return "其他"; // 硬排除在入库层，这里绝不映射进大类展示
+  if (CHAOJU_RE.test(t) || CHAOJU_RE.test(str(title))) return "潮剧"; // 须在 /剧/ 判电视剧之前
   if (/AI漫剧/i.test(t)) return "AI漫剧";
   if (/短剧/.test(t)) return "短剧";
   if (/解说/.test(t)) return "电影解说";
   if (["足球", "篮球", "网球"].includes(t) || /体育/.test(t)) return "体育";
   if (/综艺/.test(t)) return "综艺";
   if (/动漫|动画/.test(t)) return "动漫";
-  if (/记录|纪录/.test(t)) return "纪录片";
+  if (/记录|纪录/.test(t)) return HIDDEN_CATEGORY;
   if (/预告/.test(t)) return "其他";
   if (/片$|电影/.test(t)) return "电影";
   if (/剧/.test(t)) return "电视剧";
   return "其他";
 }
+// 存量行 category 是旧映射（潮剧曾落电视剧）：输出时按 type_name/标题再认一次
+function effectiveCategory(row) {
+  if (CHAOJU_RE.test(str(row && row.type_name)) || CHAOJU_RE.test(str(row && row.title))) return "潮剧";
+  return (row && row.category) || categoryOf(row && row.type_name, row && row.title);
+}
+function isHiddenCategoryRow(row) { return effectiveCategory(row) === HIDDEN_CATEGORY; }
 function toVod(row, detail) {
   const out = {
     vod_id: compositeId(row),
     vod_name: row.title || "",
-    vod_sub: [row.sub_title, row.type_name && row.type_name !== (row.category || categoryOf(row.type_name)) ? row.type_name : ""].filter(Boolean).join(" · "),
-    type_id: categoryId(row.category || categoryOf(row.type_name)),
-    type_name: row.category || categoryOf(row.type_name),
+    vod_sub: [row.sub_title, row.type_name && row.type_name !== effectiveCategory(row) ? row.type_name : ""].filter(Boolean).join(" · "),
+    type_id: categoryId(effectiveCategory(row)),
+    type_name: effectiveCategory(row),
     vod_pic: row.pic || "",
     vod_remarks: row.remarks || "",
     vod_year: row.year || "",
@@ -775,8 +791,8 @@ function toWebVod(w, detail) {
     vod_id: String(WEB_ID_OFFSET + Number(w.id)),
     vod_name: w.title || "",
     vod_sub: "",
-    type_id: categoryId(categoryOf(w.media_type || "")),
-    type_name: w.media_type || "网页资料",
+    type_id: categoryId(categoryOf(w.media_type || "", w.title)),
+    type_name: categoryOf(w.media_type || "", w.title) === "潮剧" ? "潮剧" : (w.media_type || "网页资料"),
     vod_pic: w.image_url || "",
     vod_remarks: rating ? "评分" + rating : "",
     vod_year: extractYear(w.year),
@@ -812,7 +828,7 @@ async function queryWebCandidates(env, wd, limit) {
         "SELECT " + WEB_COLS + " FROM web_items ORDER BY updated_at DESC, id DESC LIMIT ?"
       ).bind(limit).all();
     }
-    return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w) && !isYoutubeWebItem(w));
+    return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w) && !isYoutubeWebItem(w) && categoryOf(w.media_type || "") !== HIDDEN_CATEGORY);
   } catch { return []; }
 }
 async function persistWebMatch(env, w, item) {
@@ -877,7 +893,7 @@ async function batchMatchWebItems(env, cands) {
       const res = await env.DB.prepare(
         "SELECT " + ITEM_LIST_COLS + " FROM items WHERE title IN (" + frags.map(() => "?").join(",") + ") ORDER BY updated_at DESC, id DESC LIMIT 200"
       ).bind(...frags).all();
-      const rows = (res.results || []).filter((r) => !isAdultItem(r));
+      const rows = (res.results || []).filter((r) => !isAdultItem(r) && !isHiddenCategoryRow(r));
       const toPersist = [];
       for (const w of rest) {
         const hits = rows.filter((r) => titlesMatch(r.title, w.title) && yearsCompatible(r.year, w.year));
@@ -906,7 +922,7 @@ async function queryWebForRows(env, rows) {
       (prefixes.length ? " OR " + prefixes.map(() => "title LIKE ?").join(" OR ") : "") +
       " ORDER BY updated_at DESC, id DESC LIMIT 100"
     ).bind(...frags, ...prefixes.map((x) => x + "%")).all();
-    return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w) && !isYoutubeWebItem(w));
+    return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w) && !isYoutubeWebItem(w) && categoryOf(w.media_type || "") !== HIDDEN_CATEGORY);
   } catch { return []; }
 }
 function enrichRowWithWeb(row, webCandidates) {
@@ -931,12 +947,27 @@ function buildWhere(sp, excludeIds, playableOnly) {
     }
   }
   const t = (sp.get("t") || sp.get("type") || "").trim();
+  // 年份是附加筛选、不是绑全站（2026-12-24 Lin 报）：分类与年份可叠加——
+  // t=分类 + year=/f={"year":..}，或 t=年份分类(12025) + cat=分类id/中文，两路都认。
+  const catParam = (sp.get("cat") || sp.get("category") || "").trim();
+  const pushCategory = (name) => {
+    if (name === HIDDEN_CATEGORY) { conds.push("1 = 0"); return; } // 纪录片已去掉，旧 id/中文都查不到
+    if (name === "潮剧") { // 存量行 category 还是旧映射，按 type_name/标题一并认
+      conds.push("(category = '潮剧' OR type_name LIKE '%潮剧%' OR title LIKE '%潮剧%' OR type_name LIKE '%潮汕戏%' OR title LIKE '%潮汕戏%')");
+      return;
+    }
+    conds.push("category = ?"); binds.push(name);
+  };
   if (t) {
     const classYear = yearFromClassId(t) || (/^(19|20)\d{2}年?$/.test(t) ? parseInt(t, 10) : 0);
     if (classYear) { conds.push(YEAR_SQL + " = ?"); binds.push(classYear); }
-    else if (CATEGORY_ORDER.includes(t)) { conds.push("category = ?"); binds.push(t); }
-    else if (categoryById(t) && /^\d+$/.test(t)) { conds.push("category = ?"); binds.push(categoryById(t)); }
+    else if (CATEGORY_ORDER.includes(t) || t === HIDDEN_CATEGORY) pushCategory(t);
+    else if (categoryById(t) && /^\d+$/.test(t)) pushCategory(categoryById(t));
     else { conds.push("(type_id = ? OR type_name = ?)"); binds.push(t, t); }
+  }
+  if (catParam) {
+    if (CATEGORY_ORDER.includes(catParam) || catParam === HIDDEN_CATEGORY) pushCategory(catParam);
+    else if (categoryById(catParam) && /^\d+$/.test(catParam)) pushCategory(categoryById(catParam));
   }
   const year = yearParam(sp);
   if (year) { conds.push(YEAR_SQL + " = ?"); binds.push(parseInt(year, 10)); }
@@ -967,7 +998,7 @@ async function queryList(env, sp, opts = {}) {
     "SELECT " + ITEM_LIST_COLS + " FROM items" + where +
     " ORDER BY " + (wdQ ? "(title = ?) DESC, (title LIKE ?) DESC, " + (isChunwanWd(wdQ) ? "(title LIKE '%中央%春节联欢晚会%') DESC, " + YEAR_SQL + " DESC, " : "") + RANK_ORDER_SQL + ", " : (opts.yearOrder ? YEAR_SQL + " DESC, " : (opts.playableOnly ? "" : RANK_ORDER_SQL + ", "))) + "updated_at DESC, id DESC LIMIT ? OFFSET ?"
   ).bind(...binds, ...(wdQ ? [wdQ, wdQ + "%"] : []), qLimit, qOffset).all();
-  const rows = (rowsRes.results || []).filter((r) => !isAdultItem(r));
+  const rows = (rowsRes.results || []).filter((r) => !isAdultItem(r) && !isHiddenCategoryRow(r));
   let total;
   const countKey = where + "|" + binds.join(",");
   const cachedCount = countCache.get(countKey);
@@ -1091,13 +1122,27 @@ async function queryClasses(env) {
     "SELECT category, COUNT(*) AS c FROM items WHERE category <> '' AND play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND NOT " + UNUSABLE_SQL + " GROUP BY category"
   ).all();
   const counts = new Map((res.results || []).map((r) => [r.category, r.c]));
-  const cls = CATEGORY_ORDER.filter((c) => counts.get(c) > 0)
-    .map((c) => ({ type_id: categoryId(c), type_name: c, type_pid: 0, type_count: counts.get(c), filters: [yearFilter()] }));
+  counts.delete(HIDDEN_CATEGORY);
+  try { // 潮剧存量行 category 还是旧映射（多在电视剧），单独计数并从电视剧里扣掉
+    const chao = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM items WHERE play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND NOT " + UNUSABLE_SQL +
+      " AND (category = '潮剧' OR type_name LIKE '%潮剧%' OR title LIKE '%潮剧%' OR type_name LIKE '%潮汕戏%' OR title LIKE '%潮汕戏%')"
+    ).first();
+    const chaoCount = chao && chao.c ? chao.c : 0;
+    if (chaoCount > 0) {
+      const already = counts.get("潮剧") || 0;
+      counts.set("潮剧", chaoCount);
+      if (counts.get("电视剧")) counts.set("电视剧", Math.max(0, counts.get("电视剧") - (chaoCount - already)));
+    }
+  } catch {}
+  // 潮剧即使暂时 0 条也出分类（Lin 点名要的类，采集到了自动有数）；其余类无条目不出
+  const cls = CATEGORY_ORDER.filter((c) => counts.get(c) > 0 || c === "潮剧")
+    .map((c) => ({ type_id: categoryId(c), type_name: c, type_pid: 0, type_count: counts.get(c) || 0, filters: [yearFilter()] }));
   // 近年年份分类接在大类后面（分类行直接能选，不靠 filters 渲染）；计数查询与分类同条件、
   // 结果随 classesCache 缓存 6 小时，走 0014 能播年份部分索引，不增 D1 读量级。
   try {
     const yres = await env.DB.prepare(
-      "SELECT " + YEAR_SQL + " AS y, COUNT(*) AS c FROM items WHERE play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND NOT " + UNUSABLE_SQL + " GROUP BY y"
+      "SELECT " + YEAR_SQL + " AS y, COUNT(*) AS c FROM items WHERE play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND COALESCE(category,'') <> '" + HIDDEN_CATEGORY + "' AND NOT " + UNUSABLE_SQL + " GROUP BY y"
     ).all();
     const ycounts = new Map((yres.results || []).map((r) => [Number(r.y), r.c]));
     const maxY = new Date().getUTCFullYear() + 1;
@@ -1655,7 +1700,7 @@ function normalizeItem(raw) {
     sub_title: str(pick(raw, ["vod_sub", "sub", "subtitle"])),
     type_id: typeId,
     type_name: typeName || typeId,
-    category: categoryOf(typeName || typeId),
+    category: categoryOf(typeName || typeId, str(pick(raw, ["vod_name", "name", "title"]))),
     year: str(pick(raw, ["vod_year", "year"])),
     area: str(pick(raw, ["vod_area", "area"])),
     lang: str(pick(raw, ["vod_lang", "lang", "language"])),
@@ -1712,7 +1757,7 @@ async function upsertItems(env, sourceId, items) {
   for (let i = 0; i < items.length; i += 40) {
     const chunk = items.slice(i, i + 40);
     await env.DB.batch(chunk.map((it) =>
-      env.DB.prepare(UPSERT_SQL).bind(sourceId, it.source_vod_id, it.title, it.sub_title, it.type_id, it.type_name, it.category || categoryOf(it.type_name), it.year, it.area, it.lang, it.pic, it.remarks, it.content, it.actor, it.director, it.play_from, it.play_url, it.down_from, it.down_url, it.source_time, it.raw_json)
+      env.DB.prepare(UPSERT_SQL).bind(sourceId, it.source_vod_id, it.title, it.sub_title, it.type_id, it.type_name, it.category || categoryOf(it.type_name, it.title), it.year, it.area, it.lang, it.pic, it.remarks, it.content, it.actor, it.director, it.play_from, it.play_url, it.down_from, it.down_url, it.source_time, it.raw_json)
     ));
     n += chunk.length;
   }
@@ -4026,7 +4071,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v31" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v32" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
