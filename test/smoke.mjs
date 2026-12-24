@@ -122,7 +122,7 @@ check("filter t=1 total=5", byType.data.total === 5, JSON.stringify(byType.data.
 const byYear = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&year=2026"));
 check("filter year=2026 total=10 (含搜索透传的 variant:104)", byYear.data.total === 10, JSON.stringify(byYear.data.total));
 const cls = await req("GET", cmsPath("/api.php/provide/vod/?ac=list"));
-check("ac=list class+list type_pid=0", Array.isArray(cls.data.class) && cls.data.class.length === 2 && cls.data.class.every((c) => c.type_pid === 0) && Array.isArray(cls.data.list), JSON.stringify(cls.data.class));
+check("ac=list class+list type_pid=0 电影>电视剧>潮剧 无纪录片", Array.isArray(cls.data.class) && cls.data.class.length >= 3 && cls.data.class.every((c) => c.type_pid === 0) && Array.isArray(cls.data.list) && cls.data.class[0].type_name === "电影" && cls.data.class[1].type_name === "电视剧" && cls.data.class.some((c) => c.type_id === 11 && c.type_name === "潮剧") && !cls.data.class.some((c) => c.type_name === "纪录片"), JSON.stringify((cls.data.class || []).map((c) => c.type_id + ":" + c.type_name)));
 const notFound = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=999999"));
 check("detail not found code=0", notFound.data.code === 0 && Array.isArray(notFound.data.list) && notFound.data.list.length === 0, JSON.stringify(notFound.data));
 
@@ -172,6 +172,9 @@ check("detail fallback from upstream", df0.vod_name === "详情兜底剧" && !!d
 // 成人词搜索：不问上游、无成人结果
 const searchAdult = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("成人")));
 check("adult keyword search empty", searchAdult.data.total === 0 && (searchAdult.data.list || []).length === 0, JSON.stringify(searchAdult.data).slice(0, 200));
+// 长标题 wd 回归（2026-12-24 线上 LIKE pattern too complex 500）：整条标题+特殊字符当 wd 必须 200 不 500
+const searchLongTitle = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("爆米花潮剧《龙井渡头》-广东粤东潮剧院100%_")));
+check("long-title wd search not 500", searchLongTitle.status === 200 && searchLongTitle.data.code === 1, searchLongTitle.status + " " + JSON.stringify(searchLongTitle.data).slice(0, 200));
 
 // 订阅重置：旧 tk 立即失效
 const rot2 = await req("POST", "/api/admin/subscription/rotate", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirm: true }) });

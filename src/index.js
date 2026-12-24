@@ -827,17 +827,20 @@ function toWebVod(w, detail) {
   }
   return out;
 }
+// 2026-12-24 Lin Windows 搜索 500 根因：播放器聚合搜把整条长标题当 wd（如「爆米花潮剧《龙井渡头》-广东粤东潮剧院」），
+// 进 LIKE '%wd%' 触发 D1 SQLITE_ERROR "LIKE or GLOB pattern too complex"。用户词一律改 instr 子串匹配
+// （lower 只折 ASCII、与 LIKE 的 ASCII 不敏感等价；%/_ 也自动变字面量），固定短词 LIKE 不动。
+function containsSql(col) { return "instr(lower(COALESCE(" + col + ",'')), lower(?)) > 0"; }
 const WEB_ADULT_SQL = "title NOT LIKE '%成人%' AND title NOT LIKE '%伦理%' AND title NOT LIKE '%三级%' AND title NOT LIKE '%色情%' AND title NOT LIKE '%情色%' AND description NOT LIKE '%成人%' AND description NOT LIKE '%伦理%' AND description NOT LIKE '%三级%' AND description NOT LIKE '%色情%' AND description NOT LIKE '%情色%' AND site_name NOT LIKE '%成人%' AND site_name NOT LIKE '%伦理%' AND site_name NOT LIKE '%三级%' AND site_name NOT LIKE '%色情%' AND site_name NOT LIKE '%情色%'";
 async function queryWebCandidates(env, wd, limit) {
   try {
     let res;
     if (wd) {
       if (ADULT_BLOCK_RE.test(wd)) return [];
-      const like = "%" + wd + "%";
       const extra = searchAliasTerms(wd).slice(1);
       res = await env.DB.prepare(
-        "SELECT " + WEB_COLS + " FROM web_items WHERE (title LIKE ? OR description LIKE ? OR actors LIKE ? OR director LIKE ?" + extra.map(() => " OR title LIKE ?").join("") + ") ORDER BY updated_at DESC, id DESC LIMIT ?"
-      ).bind(like, like, like, like, ...extra.map((t) => "%" + t + "%"), limit).all();
+        "SELECT " + WEB_COLS + " FROM web_items WHERE (" + containsSql("title") + " OR " + containsSql("description") + " OR " + containsSql("actors") + " OR " + containsSql("director") + extra.map(() => " OR " + containsSql("title")).join("") + ") ORDER BY updated_at DESC, id DESC LIMIT ?"
+      ).bind(wd, wd, wd, wd, ...extra, limit).all();
     } else {
       res = await env.DB.prepare(
         "SELECT " + WEB_COLS + " FROM web_items ORDER BY updated_at DESC, id DESC LIMIT ?"
@@ -934,9 +937,9 @@ async function queryWebForRows(env, rows) {
   try {
     const res = await env.DB.prepare(
       "SELECT " + WEB_COLS + " FROM web_items WHERE title IN (" + frags.map(() => "?").join(",") + ")" +
-      (prefixes.length ? " OR " + prefixes.map(() => "title LIKE ?").join(" OR ") : "") +
+      (prefixes.length ? " OR " + prefixes.map(() => "instr(lower(title), lower(?)) = 1").join(" OR ") : "") +
       " ORDER BY updated_at DESC, id DESC LIMIT 100"
-    ).bind(...frags, ...prefixes.map((x) => x + "%")).all();
+    ).bind(...frags, ...prefixes).all();
     return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w) && !isYoutubeWebItem(w) && categoryOf(w.media_type || "") !== HIDDEN_CATEGORY);
   } catch { return []; }
 }
@@ -975,12 +978,11 @@ function buildWhere(sp, excludeIds, playableOnly) {
     const terms = searchAliasTerms(wd);
     const ym = wd.match(/^(19|20)(\d{2})年?春晚$/);
     if (ym) {
-      conds.push("((title LIKE ? OR sub_title LIKE ? OR actor LIKE ? OR director LIKE ?) OR (title LIKE '%春节联欢晚会%' AND " + YEAR_SQL + " = ?))");
-      const like = "%" + wd + "%";
-      binds.push(like, like, like, like, parseInt(ym[1] + ym[2], 10));
+      conds.push("((" + containsSql("title") + " OR " + containsSql("sub_title") + " OR " + containsSql("actor") + " OR " + containsSql("director") + ") OR (title LIKE '%春节联欢晚会%' AND " + YEAR_SQL + " = ?))");
+      binds.push(wd, wd, wd, wd, parseInt(ym[1] + ym[2], 10));
     } else {
-      conds.push("(" + terms.map(() => "(title LIKE ? OR sub_title LIKE ? OR actor LIKE ? OR director LIKE ?)").join(" OR ") + ")");
-      for (const t of terms) { const like = "%" + t + "%"; binds.push(like, like, like, like); }
+      conds.push("(" + terms.map(() => "(" + containsSql("title") + " OR " + containsSql("sub_title") + " OR " + containsSql("actor") + " OR " + containsSql("director") + ")").join(" OR ") + ")");
+      for (const t of terms) binds.push(t, t, t, t);
     }
   }
   const t = (sp.get("t") || sp.get("type") || "").trim();
@@ -1033,8 +1035,8 @@ async function queryList(env, sp, opts = {}) {
   const wdQ = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   const rowsRes = await env.DB.prepare(
     "SELECT " + ITEM_LIST_COLS + " FROM items" + where +
-    " ORDER BY " + (wdQ ? "(title = ?) DESC, (title LIKE ?) DESC, " + (isChunwanWd(wdQ) ? "(title LIKE '%中央%春节联欢晚会%') DESC, " + YEAR_SQL + " DESC, " : "") + RANK_ORDER_SQL + ", " : (opts.yearOrder ? YEAR_SQL + " DESC, " : (opts.playableOnly ? "" : RANK_ORDER_SQL + ", "))) + "updated_at DESC, id DESC LIMIT ? OFFSET ?"
-  ).bind(...binds, ...(wdQ ? [wdQ, wdQ + "%"] : []), qLimit, qOffset).all();
+    " ORDER BY " + (wdQ ? "(title = ?) DESC, (instr(lower(title), lower(?)) = 1) DESC, " + (isChunwanWd(wdQ) ? "(title LIKE '%中央%春节联欢晚会%') DESC, " + YEAR_SQL + " DESC, " : "") + RANK_ORDER_SQL + ", " : (opts.yearOrder ? YEAR_SQL + " DESC, " : (opts.playableOnly ? "" : RANK_ORDER_SQL + ", "))) + "updated_at DESC, id DESC LIMIT ? OFFSET ?"
+  ).bind(...binds, ...(wdQ ? [wdQ, wdQ] : []), qLimit, qOffset).all();
   const rows = (rowsRes.results || []).filter((r) => !isAdultItem(r) && !isHiddenCategoryRow(r));
   let total;
   const countKey = where + "|" + binds.join(",");
@@ -1161,9 +1163,14 @@ async function queryMergedListFresh(env, sp) {
       list: wd ? sortSearchVods(dedupeSearchVods(page === 1 ? [...front, ...itemVods] : itemVods), wd) : (page === 1 ? [...front, ...itemVods] : itemVods),
     };
   } catch (e) {
-    // 合并补全失败（D1 过载等）降级为纯 items 列表，绝不整请求 500
-    const q = await queryList(env, sp, { playableOnly: !wd, yearOrder: !wd && !hasFilter });
-    return { page, pagecount: q.pagecount, limit, total: q.total, list: q.rows.map((r) => toVod(r, false)) };
+    // 合并补全失败（D1 过载等）降级为纯 items 列表；降级再失败回空列表，绝不整请求 500（2026-12-24 长标题 wd LIKE 500 教训）
+    try {
+      const q = await queryList(env, sp, { playableOnly: !wd, yearOrder: !wd && !hasFilter });
+      return { page, pagecount: q.pagecount, limit, total: q.total, list: q.rows.map((r) => toVod(r, false)) };
+    } catch (e2) {
+      console.error("zxys-collect list fallback failed", (e2 && e2.message) || String(e2));
+      return { page, pagecount: 0, limit, total: 0, list: [] };
+    }
   }
 }
 let classesCache = { at: 0, cls: null };
@@ -3140,7 +3147,7 @@ async function handleAdmin(env, req, url, ctx) {
     return json(await queueWebTask(env,ctx,sourceId,'search',{keyword}),202);
   }
   if (path === "/api/admin/web-items" && method === "GET") {
-    const q=str(url.searchParams.get('q')).trim().slice(0,100); const limit=clampInt(url.searchParams.get('limit'),50,1,100); const noAdult="w.title NOT LIKE '%成人%' AND w.title NOT LIKE '%伦理%' AND w.title NOT LIKE '%三级%' AND w.title NOT LIKE '%色情%' AND w.title NOT LIKE '%情色%' AND w.description NOT LIKE '%成人%' AND w.description NOT LIKE '%伦理%' AND w.description NOT LIKE '%三级%' AND w.description NOT LIKE '%色情%' AND w.description NOT LIKE '%情色%'"; const r=q ? await env.DB.prepare('SELECT w.*,s.name AS source_name FROM web_items w JOIN web_sources s ON s.id=w.source_id WHERE ('+noAdult+') AND (w.title LIKE ? OR w.description LIKE ?) ORDER BY w.updated_at DESC LIMIT ?').bind('%'+q+'%','%'+q+'%',limit).all() : await env.DB.prepare('SELECT w.*,s.name AS source_name FROM web_items w JOIN web_sources s ON s.id=w.source_id WHERE '+noAdult+' ORDER BY w.updated_at DESC LIMIT ?').bind(limit).all(); return json({items:r.results||[]});
+    const q=str(url.searchParams.get('q')).trim().slice(0,100); const limit=clampInt(url.searchParams.get('limit'),50,1,100); const noAdult="w.title NOT LIKE '%成人%' AND w.title NOT LIKE '%伦理%' AND w.title NOT LIKE '%三级%' AND w.title NOT LIKE '%色情%' AND w.title NOT LIKE '%情色%' AND w.description NOT LIKE '%成人%' AND w.description NOT LIKE '%伦理%' AND w.description NOT LIKE '%三级%' AND w.description NOT LIKE '%色情%' AND w.description NOT LIKE '%情色%'"; const r=q ? await env.DB.prepare('SELECT w.*,s.name AS source_name FROM web_items w JOIN web_sources s ON s.id=w.source_id WHERE ('+noAdult+') AND (instr(lower(COALESCE(w.title,"")),lower(?))>0 OR instr(lower(COALESCE(w.description,"")),lower(?))>0) ORDER BY w.updated_at DESC LIMIT ?').bind(q,q,limit).all() : await env.DB.prepare('SELECT w.*,s.name AS source_name FROM web_items w JOIN web_sources s ON s.id=w.source_id WHERE '+noAdult+' ORDER BY w.updated_at DESC LIMIT ?').bind(limit).all(); return json({items:r.results||[]});
   }
   if (path === "/api/admin/web-tasks" && method === "GET") {
     const limit=clampInt(url.searchParams.get('limit'),50,1,100); const r=await env.DB.prepare('SELECT * FROM collection_tasks ORDER BY id DESC LIMIT ?').bind(limit).all(); return json({tasks:r.results||[]});
@@ -4161,7 +4168,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v35" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v36" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
