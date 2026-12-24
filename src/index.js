@@ -546,6 +546,11 @@ const CHAOJU_RE = /潮剧|潮汕戏|潮州戏/;
 const CHAOJU_CLASSICS = ["陈三五娘", "苏六娘", "龙井渡头"];
 function isChaojuSeedWd(kw) { const k = str(kw).trim(); return CHAOJU_RE.test(k) || CHAOJU_CLASSICS.some((c) => k.includes(c)); }
 function isChaojuTitle(title) { const t = str(title); return CHAOJU_RE.test(t) || CHAOJU_CLASSICS.some((c) => t.includes(c)); }
+// 2026-12-24 Lin 问潮剧演唱会搜不进来：演唱会是平台 UGC 单视频（优酷 componentMap 1005、
+// 爱奇艺 mesh 模板108 短视频），不是专辑，采集只认专辑模板所以全漏。只对演唱会种子词放行 UGC，
+// 标题须潮剧/潮曲 + 演唱会/演唱汇/票友双证据，防普通 UGC 垃圾进库。
+function isChaojuConcertWd(kw) { return /演唱会|演唱汇/.test(str(kw)) && isChaojuSeedWd(kw); }
+function isChaojuConcertTitle(title) { const t = str(title); return !/暗潮/.test(t) && /(潮剧|潮汕戏|潮州戏|潮曲|潮乐)/.test(t) && /(演唱会|演唱汇|票友)/.test(t); }
 function isChaojuWebItem(w) {
   if (!w || /暗潮/.test(str(w.title))) return false; // 「职场暗潮剧」子串误认，排除
   if (CHAOJU_RE.test(str(w.media_type)) || isChaojuTitle(w.title)) return true;
@@ -2593,13 +2598,18 @@ function meshAlbums(data, siteIds, keyword) {
 const out = [];
 const tpls = data && data.data && Array.isArray(data.data.templates)? data.data.templates: [];
 for (const t of tpls) {
-if (![101, 102, 103].includes(Number(t.template))) continue;
+const isUgcTpl = Number(t.template) === 108;
+if (![101, 102, 103].includes(Number(t.template)) && !(isUgcTpl && isChaojuConcertWd(keyword))) continue;
 const a = t.albumInfo || {};
 const title = stripTags(a.title || "").trim();
 if (!title ||!siteIds.includes(str(a.siteId))) continue;
 const chaoSeed = isChaojuSeedWd(keyword);
 const chaoEvidence = !/暗潮/.test(title) && (CHAOJU_RE.test(title + " " + str(a.introduction) + " " + str(a.channel)) || isChaojuTitle(title));
-if (!titlesMatch(title, keyword) &&!title.includes(keyword) &&!(chaoSeed && chaoEvidence)) continue;
+if (isUgcTpl) { // UGC 只收整场演唱会：标题双证据 + 时长>=20分钟，短片段/预告不要
+if (!isChaojuConcertTitle(title)) continue;
+const dur = str(a.subscriptContent).split(":").reduce((acc, x) => acc * 60 + (parseInt(x, 10) || 0), 0);
+if (dur < 1200) continue;
+} else if (!titlesMatch(title, keyword) &&!title.includes(keyword) &&!(chaoSeed && chaoEvidence)) continue;
 if (ADULT_BLOCK_RE.test(title + " " + str(a.introduction))) continue;
 const eps = [];
 for (const v of (Array.isArray(a.videos)? a.videos: [])) {
@@ -2649,6 +2659,24 @@ const data = await platformFetchJson(
 { referer: "https://search.youku.com/", timeoutMs: 15000});
 const mesh = meshAlbums(await iqiyiMeshSearch(keyword), ["youku"], keyword);
 const results = [];
+if (isChaojuConcertWd(keyword)) { // 优酷演唱会全在 UGC 组件 1005 里，专辑组件没有
+let ugcSaved = 0;
+for (const c of (Array.isArray(data.pageComponentList) ? data.pageComponentList : [])) {
+const items = (c.componentMap && c.componentMap["1005"] && c.componentMap["1005"].data) || [];
+for (const it of items) {
+const title = stripTags((it.titleDTO && it.titleDTO.displayName) || "").trim();
+if (!title || !it.videoId || !isChaojuConcertTitle(title) || ADULT_BLOCK_RE.test(title)) continue;
+const url = "https://v.youku.com/v_show/id_" + it.videoId + ".html";
+const r = await savePlatformItem(env, source, { title, eps: [{ name: "正片", url }], canonical: url,
+image_url: str(it.sourceImg), description: "", media_type: "潮剧", year: "", director: "",
+actors: str(it.userName), rating: "" }, taskId);
+if (r) { results.push(r); ugcSaved++; }
+if (ugcSaved >= 6) break;
+}
+if (ugcSaved >= 6) break;
+}
+if (results.length) return results;
+}
 const comps = data && Array.isArray(data.pageComponentList)? data.pageComponentList: [];
 let saved = 0;
 for (const c of comps) {
@@ -3010,7 +3038,7 @@ async function autoCollectWebOnSearch(env, ctx, keyword) {
     const kws = (isChunwanWd(kw) && (src.site_key === 'telegram' || src.site_key === 'wpzsou') && kw !== '历年春晚合集')
       ? [kw, '历年春晚合集']
       : (kw === '潮剧' && (src.site_key === 'iqiyi' || src.site_key === 'youku'))
-        ? [kw, ...CHAOJU_CLASSICS] : [kw]; // 搜潮剧顺带采经典剧名种子，只扩爱奇艺+优酷两源守 D1
+        ? [kw, ...CHAOJU_CLASSICS, '潮剧演唱会'] : [kw]; // 搜潮剧顺带采经典剧名+演唱会种子，只扩爱奇艺+优酷两源守 D1
     for (const k of kws) {
       try {
         // 网盘分享死得快：TG/智搜同词 12 小时重采换新分享（2026-12-23 D1降读由6小时放宽），其余源仍 24 小时守额度
@@ -4133,7 +4161,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v34" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v35" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
