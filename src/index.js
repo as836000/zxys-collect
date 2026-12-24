@@ -3107,6 +3107,7 @@ async function handleAdmin(env, req, url, ctx) {
       if (tgM) { normalized = 'https://t.me/s/' + tgM[1]; siteKey = 'telegram'; if (!tpl) tpl = normalized + '?q={keyword}'; }
       else if (u.hostname === 'wpzsou.com') { normalized = 'https://wpzsou.com'; siteKey = 'wpzsou'; if (!tpl) tpl = 'https://wpzsou.com/search?q={keyword}'; }
       else if (/(^|\.)youtube\.com$/i.test(u.hostname)) { return json({ error: 'YouTube 源已移除，不再添加' }, 400); }
+      else if (/(^|\.)douyin\.com$/i.test(u.hostname)) { return json({ error: '抖音接不了：机房出口被风控、短视频成人过滤保证不了，进不了搜索线路' }, 400); }
       else if (/(^|\.)iqiyi\.com$/i.test(u.hostname)) { normalized = 'https://iqiyi.com'; siteKey = 'iqiyi'; if (!tpl) tpl = 'https://so.iqiyi.com/so/q_{keyword}'; }
       else if (/(^|\.)qq\.com$/i.test(u.hostname)) { normalized = 'https://qq.com'; siteKey = 'qq'; if (!tpl) tpl = 'https://v.qq.com/x/search/?q={keyword}'; }
       else if (/(^|\.)youku\.com$/i.test(u.hostname)) { normalized = 'https://youku.com'; siteKey = 'youku'; if (!tpl) tpl = 'https://search.youku.com/api/search?keyword={keyword}'; }
@@ -3116,6 +3117,24 @@ async function handleAdmin(env, req, url, ctx) {
       else normalized = u.origin;
     } catch { return json({ error: '网站主页 URL 无效' }, 400); }
     const badTpl = validateSearchTemplate(tpl, normalized, env); if (badTpl) return json({ error: badTpl }, 400);
+    // 通用站先探 MacCMS provide 接口：认出来直接当播放源入库，搜索现搜+详情线路自动跟上
+    // （2026-12-24 电影天堂 dyttzy.tv 被猜成 vodsearch 模板 404、加了没进线路的教训）
+    if (siteKey === 'generic') {
+      try {
+        const apiUrl = normalized + '/api.php/provide/vod/';
+        const probe = await fetchUpstreamJson(apiUrl + '?ac=list&at=json', env, { timeoutMs: 8000, attempts: 1 });
+        if (probe && Number(probe.code) === 1 && Array.isArray(probe.list) && probe.list.length) {
+          const exist = await env.DB.prepare('SELECT * FROM sources WHERE api_url=?').bind(apiUrl).first();
+          if (exist) {
+            if (!exist.enabled) await env.DB.prepare("UPDATE sources SET enabled=1,updated_at=datetime('now') WHERE id=?").bind(exist.id).run();
+            return json({ source: { ...exist, enabled: 1 }, note: '认出来是 MacCMS 播放源，已启用，进搜索和线路了' }, 201);
+          }
+          const r = await env.DB.prepare('INSERT INTO sources (name,api_url,kind,enabled,page_size,rights_confirmed_at) VALUES (?,?,?,?,20,?)')
+            .bind(name.slice(0, 160), apiUrl, 'maccms', b.enabled === false ? 0 : 1, new Date().toISOString()).run();
+          return json({ source: await env.DB.prepare('SELECT * FROM sources WHERE id=?').bind(r.meta.last_row_id).first(), note: '认出来是 MacCMS 播放源，已加进搜索和线路' }, 201);
+        }
+      } catch {}
+    }
     try { const r = await env.DB.prepare('INSERT INTO web_sources (name,site_key,base_url,search_url_template,enabled,interval_minutes,rights_confirmed_at) VALUES (?,?,?,?,?,?,datetime(\'now\'))').bind(name.slice(0,160), siteKey.slice(0,40), normalized, tpl.slice(0,2000), b.enabled === false ? 0 : 1, clampInt(b.interval_minutes,1440,60,10080)).run(); return json({ source: await env.DB.prepare('SELECT * FROM web_sources WHERE id=?').bind(r.meta.last_row_id).first() },201); } catch (e) { return json({ error: '来源保存失败（可能已存在）：' + e.message },400); }
   }
   const webSourceMatch = path.match(/^\/api\/admin\/web-sources\/(\d+)$/);
@@ -4060,7 +4079,7 @@ document.getElementById('addWebSource').addEventListener('click',function(){
   btn.disabled=true; btn.textContent='添加中…'; msgEl.style.color=''; msgEl.textContent='正在添加「'+nameVal+'」…';
   webApi('/api/admin/web-sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
   .then(function(d){ var nm=(d.source&&d.source.name)||body.name;
-    var msg='已添加：'+nm+'，在下面「已加的站」里能看到。'+(inferred?'':'没认出它的搜索方式，可在高级设置里补搜索模板。');
+    var msg='已添加：'+nm+'。'+(d.note?d.note+'。':'在下面「已加的站」里能看到。');
     msgEl.style.color='#137a4a'; msgEl.textContent=msg; showOk(msg);
     document.getElementById('webName').value=''; document.getElementById('webBase').value='';
     document.getElementById('webSearchTemplate').value=''; document.getElementById('webRights').checked=false;
