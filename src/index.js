@@ -1809,6 +1809,19 @@ function buildUpstreamUrl(source, page) {
   }
   return u.toString();
 }
+// 按年份拉最新一页：认 year 参数的源（量子/电影天堂实测）直接 year=YYYY；
+// 不认的源（如意实测 year 被忽略）由调用方探测后改 wd=YYYY 兜底，入库前再按年过滤。
+function buildUpstreamYearUrl(source, year, useWd) {
+  const u = new URL(buildUpstreamUrl(source, 1));
+  if (useWd) u.searchParams.set("wd", String(year));
+  else u.searchParams.set("year", String(year));
+  return u.toString();
+}
+function extractTotal(data) {
+  if (!data || typeof data !== "object") return 0;
+  const n = parseInt(data.total ?? data.totalCount ?? data.recordcount, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
 const UPSERT_SQL =
   "INSERT INTO items (source_id, source_vod_id, title, sub_title, type_id, type_name, category, year, area, lang, pic, remarks, content, actor, director, play_from, play_url, down_from, down_url, source_time, raw_json) " +
   "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
@@ -2061,7 +2074,7 @@ async function resolveDetail(env, idsParam, ctx, origin) {
   }
   return found;
 }
-async function syncSource(env, source, pagesWanted) {
+async function syncSource(env, source, pagesWanted, opts) {
   const started = new Date().toISOString();
   let fetched = 0, upserted = 0, pagesDone = 0;
   let lastPage = (source.next_page && source.next_page > 0) ? source.next_page : 1;
@@ -2081,14 +2094,54 @@ async function syncSource(env, source, pagesWanted) {
   try {
     const bad0 = validateUpstreamUrl(source.api_url, env);
     if (bad0) throw new Error("SSRF 防护拦截：" + bad0);
+    // 同源本轮所有页先内存去重再一次入库（D1 省：少 batch 调用；未变行 upsert 的 WHERE 本就不写）
+    const collected = new Map();
+    const ingest = (rawList, onlyYear) => {
+      fetched += rawList.length;
+      for (const x of rawList.map(normalizeItem)) {
+        if (!x || x.source_vod_id === "" || isAdultItem(x)) continue;
+        if (onlyYear && extractYear(x.year) !== String(onlyYear)) continue;
+        collected.set(x.source_vod_id, x);
+      }
+    };
+    if (opts && opts.freshYears) {
+      // 每轮先拉第 1 页最新（上游按更新时间排），再按年份历年各拉最新一页补齐（2026-12-26 Lin 定，别漏年），
+      // 最后才翻游标老库页（下方循环）。年份范围与分类行一致：明年往前 10 年。
+      const first = await fetchUpstreamJson(buildUpstreamUrl(source, 1), env);
+      const plainTotal = extractTotal(first);
+      ingest(extractList(first), 0);
+      pagesDone += 1;
+      let yearIgnored = false; // 探测到 year 参数被忽略后，本轮剩余年份改 wd 兜底
+      const maxY = new Date().getUTCFullYear() + 1;
+      for (let y = maxY; y >= maxY - 9; y--) {
+        await sleep(200);
+        try {
+          if (!yearIgnored) {
+            const data = await fetchUpstreamJson(buildUpstreamYearUrl(source, y, false), env);
+            const rawList = extractList(data);
+            // total 与无筛选一致且一页里没一条该年份 = year 参数被忽略（如意实测），切 wd 重拉本年
+            if (plainTotal > 0 && extractTotal(data) === plainTotal && !rawList.some((r) => extractYear(r && (r.vod_year ?? r.year)) === String(y))) {
+              yearIgnored = true;
+            } else {
+              ingest(rawList, y);
+              pagesDone += 1;
+              continue;
+            }
+          }
+          const data = await fetchUpstreamJson(buildUpstreamYearUrl(source, y, true), env);
+          ingest(extractList(data), y);
+          pagesDone += 1;
+        } catch (e) {
+          if (!errorMsg) errorMsg = ("年份 " + y + " 拉取失败：" + (e && e.message ? e.message : String(e))).slice(0, 500);
+        }
+      }
+    }
     for (let p = 0; p < pagesWanted; p++) {
-      if (p > 0) await sleep(350);
+      if (p > 0 || (opts && opts.freshYears)) await sleep(350);
       const data = await fetchUpstreamJson(buildUpstreamUrl(source, lastPage), env);
       const rawList = extractList(data);
       const pagecount = extractPagecount(data);
-      const items = rawList.map(normalizeItem).filter((x) => x && x.source_vod_id !== "" && !isAdultItem(x));
-      if (items.length) upserted += await upsertItems(env, source.id, items);
-      fetched += rawList.length;
+      ingest(rawList, 0);
       pagesDone += 1;
       const thisPage = lastPage;
       lastPage += 1;
@@ -2096,6 +2149,7 @@ async function syncSource(env, source, pagesWanted) {
       nextPage = lastPage;
       if (!rawList.length) { nextPage = thisPage + 1; break; }
     }
+    if (collected.size) upserted += await upsertItems(env, source.id, [...collected.values()]);
   } catch (e) {
     status = "error";
     errorMsg = (e && e.message ? e.message : String(e)).slice(0, 500);
@@ -2122,7 +2176,7 @@ async function syncAll(env, pagesWanted) {
   }
   return results;
 }
-// Cron 分片轮转：每轮只跑 CRON_BATCH_SOURCES 个源（子请求 10源x2页=20 < 50 上限，36 源约 4 轮覆盖），源间错峰不齐射
+// Cron 分片轮转：每轮只跑 CRON_BATCH_SOURCES 个源，源间错峰不齐射。现 3 源 x(1+10年+1老页)=36 次上游请求/轮。
 async function syncCronBatch(env) {
   const rows = await listSyncableSources(env);
   if (!rows.length) return [];
@@ -2133,7 +2187,7 @@ async function syncCronBatch(env) {
   const results = [];
   for (let i = 0; i < batch.length; i++) {
     if (i > 0) await sleep(350);
-    results.push(await syncSource(env, batch[i], 1)); // D1 省读/写：每轮每源 1 页
+    results.push(await syncSource(env, batch[i], 1, { freshYears: true })); // 每轮每源：第1页最新+历年各1页+游标老库1页
   }
   return results;
 }
@@ -3260,8 +3314,9 @@ async function handleAdmin(env, req, url, ctx) {
       const body = await readJsonBody(req).catch(() => ({}));
       const pages = clampInt(url.searchParams.get("pages") || body.pages, 2, 1, 20);
       const wait = url.searchParams.get("wait") === "1" || body.wait === true || body.wait === 1;
-      if (wait) return json({ queued: false, result: await syncSource(env, existing, pages) });
-      if (ctx && ctx.waitUntil) ctx.waitUntil(syncSource(env, existing, pages));
+      const syncOpts = (url.searchParams.get("fresh") === "1" || body.fresh === true || body.fresh === 1) ? { freshYears: true } : undefined;
+      if (wait) return json({ queued: false, result: await syncSource(env, existing, pages, syncOpts) });
+      if (ctx && ctx.waitUntil) ctx.waitUntil(syncSource(env, existing, pages, syncOpts));
       return json({ queued: true, source_id: id, pages });
     }
     if (method === "GET") return json({ source: existing });
