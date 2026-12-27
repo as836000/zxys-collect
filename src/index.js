@@ -761,7 +761,23 @@ async function handleLive(env, req, url, ctx) {
   }
 }
 // 六个平台的 flag 名（英文/中文都认，壳按 flag 匹配解析线路）
-const PLATFORM_PARSE_FLAGS = ['qiyi', 'iqiyi', '爱奇艺', 'qq', '腾讯', 'youku', '优酷', 'mgtv', '芒果', 'acfun', 'bilibili', '哔哩'];
+// 2026-12-27 Lin 定：优酷全都播不了，删优酷线——采集不再采、输出不再出、搜索不再露，死线别出来。其他平台保留。
+function isYoukuLine(from, url) {
+  if (/^(优酷|youku)$/i.test(str(from).trim())) return true;
+  return /(^|[/$.])youku\.com([/?#]|$)/i.test(str(url));
+}
+function isYoukuWebItem(w) {
+  return !!w && (isYoukuLine(w.play_from, w.canonical_url) || isYoukuLine("", w.play_url));
+}
+function stripYoukuLines(vod) {
+  if (!vod || !vod.vod_play_url) return vod;
+  const froms = str(vod.vod_play_from).split("$$$"), urls = str(vod.vod_play_url).split("$$$");
+  const fo = [], uo = [];
+  urls.forEach((u, i) => { if (u.trim() && !isYoukuLine(froms[i], u)) { fo.push((froms[i] || ("线路" + (i + 1))).trim()); uo.push(u); } });
+  vod.vod_play_from = fo.join("$$$"); vod.vod_play_url = uo.join("$$$");
+  return vod;
+}
+const PLATFORM_PARSE_FLAGS = ['qiyi', 'iqiyi', '爱奇艺', 'qq', '腾讯', 'mgtv', '芒果', 'acfun', 'bilibili', '哔哩'];
 async function handleConfig(env, req, url) {
   const cfg = await getLiveConfig(env);
   const tk = (url.searchParams.get('tk') || url.searchParams.get('token') || '').trim();
@@ -812,7 +828,7 @@ function isChaojuConcertTitle(title) { const t = str(title); return !/暗潮/.te
 function isChaojuWebItem(w) {
   if (!w || /暗潮/.test(str(w.title))) return false; // 「职场暗潮剧」子串误认，排除
   if (CHAOJU_RE.test(str(w.media_type)) || isChaojuTitle(w.title)) return true;
-  return CHAOJU_RE.test(str(w.description)) && /^(爱奇艺|腾讯视频|优酷|芒果TV|B站|AcFun)$/.test(str(w.play_from));
+  return CHAOJU_RE.test(str(w.description)) && /^(爱奇艺|腾讯视频|芒果TV|B站|AcFun)$/.test(str(w.play_from));
 }
 function categoryOf(typeName, title) {
   const t = str(typeName);
@@ -1105,7 +1121,7 @@ async function queryWebCandidates(env, wd, limit) {
         "SELECT " + WEB_COLS + " FROM web_items ORDER BY updated_at DESC, id DESC LIMIT ?"
       ).bind(limit).all();
     }
-    return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w) && !isYoutubeWebItem(w) && categoryOf(w.media_type || "") !== HIDDEN_CATEGORY);
+    return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w) && !isYoutubeWebItem(w) && !isYoukuWebItem(w) && categoryOf(w.media_type || "") !== HIDDEN_CATEGORY);
   } catch { return []; }
 }
 async function persistWebMatch(env, w, item) {
@@ -1216,12 +1232,12 @@ async function queryChaojuWebCards(env, limit) {
     const res = await env.DB.prepare(
       "SELECT " + WEB_COLS + " FROM web_items WHERE play_url <> '' AND COALESCE(matched_vod_id,'') = '' AND title NOT LIKE '%暗潮%' AND (" +
       "media_type LIKE '%潮剧%' OR media_type LIKE '%潮汕戏%' OR title LIKE '%潮剧%' OR title LIKE '%潮汕戏%' OR title LIKE '%潮州戏%' OR " + classicCond +
-      " OR (description LIKE '%潮剧%' AND play_from IN ('爱奇艺','腾讯视频','优酷','芒果TV','B站','AcFun')))" +
+      " OR (description LIKE '%潮剧%' AND play_from IN ('爱奇艺','腾讯视频','芒果TV','B站','AcFun')))" +
       " ORDER BY updated_at DESC, id DESC LIMIT ?"
     ).bind(...CHAOJU_CLASSICS.map((c) => "%" + c + "%"), limit).all();
     const seen = new Set(), out = [];
     for (const w of res.results || []) {
-      if (!w.title || isAdultWebMeta(w) || isYoutubeWebItem(w) || !isChaojuWebItem(w)) continue;
+      if (!w.title || isAdultWebMeta(w) || isYoutubeWebItem(w) || isYoukuWebItem(w) || !isChaojuWebItem(w)) continue;
       const p = titleParts(w.title);
       const key = (p.base || w.title) + "|" + p.season;
       if (seen.has(key)) continue;
@@ -1459,7 +1475,7 @@ async function queryClasses(env) {
     const wc = await env.DB.prepare(
       "SELECT COUNT(*) AS c FROM web_items WHERE play_url <> '' AND COALESCE(matched_vod_id,'') = '' AND title NOT LIKE '%暗潮%' AND (" +
       "media_type LIKE '%潮剧%' OR title LIKE '%潮剧%' OR title LIKE '%潮汕戏%' OR title LIKE '%潮州戏%' OR " + classicCond +
-      " OR (description LIKE '%潮剧%' AND play_from IN ('爱奇艺','腾讯视频','优酷','芒果TV','B站','AcFun')))"
+      " OR (description LIKE '%潮剧%' AND play_from IN ('爱奇艺','腾讯视频','芒果TV','B站','AcFun')))"
     ).bind(...CHAOJU_CLASSICS.map((c) => "%" + c + "%")).first();
     if (wc && wc.c) counts.set("潮剧", (counts.get("潮剧") || 0) + wc.c);
   } catch {}
@@ -1582,6 +1598,7 @@ function raceTimeout(promise, ms, fallback) {
   return Promise.race([promise, new Promise((r) => setTimeout(() => r(fallback), ms))]);
 }
 async function rewriteVodPlayUrls(env, origin, vod, ctx) {
+  stripYoukuLines(vod);
   if (!vod || !vod.vod_play_url || !env.ADMIN_TOKEN) return vod;
   const lines = String(vod.vod_play_url).split("$$$");
   // 网盘分享并行展开（原串行：阿里+夸克各等一遍，冷详情13秒超播放器超时）
@@ -2273,6 +2290,7 @@ async function mergeSameTitleLines(env, row, vod) {
       urls.forEach((u, i) => {
         if (!u.trim()) return;
         const from = (froms[i] || ("线路" + (i + 1))).trim();
+        if (isYoukuLine(from, u)) return;
         if (isSuspectLine(from) && !playVerified(r)) return; // 量子死线不输出，探活通过才放出
         entries.push({ from, url: u, rank: playRank(r), m3u8: /\.m3u8(\?|$)/i.test(u) ? 0 : 1, ms: playVerified(r) && Number(r.check_ms) > 0 ? Number(r.check_ms) : 99999 });
       });
@@ -2932,6 +2950,7 @@ const n = stripTags(name).replace(/[$#]/g, "").trim().slice(0, 60);
 return n || fallback;
 }
 async function savePlatformItem(env, source, item, taskId) {
+if (source && source.site_key === "youku") return null;
 if (!item ||!item.title ||!item.canonical ||!item.eps ||!item.eps.length) return null;
 if (ADULT_BLOCK_RE.test([item.title, item.description, item.media_type].join(" "))) return null;
 const eps = item.eps.filter((e) => e && /^https:\/\//i.test(e.url)).slice(0, 300);
@@ -3155,7 +3174,7 @@ media_type: "", year: cwY2, director: "", actors: "", rating: "" }, taskId);
 return r? [r]: [];
 }
 async function collectPlatformSearch(env, source, keyword, taskId) {
-if (source.site_key === "youku") return collectYoukuSearch(env, source, keyword, taskId);
+if (source.site_key === "youku") return []; // 2026-12-27 Lin 定删优酷：不再采
 if (source.site_key === "bilibili") return collectBilibiliSearch(env, source, keyword, taskId);
 if (source.site_key === "acfun") return collectAcfunSearch(env, source, keyword, taskId);
 return collectMeshPlatform(env, source, keyword, taskId);
@@ -3246,7 +3265,7 @@ async function appendWebPlayLines(env, vod, candidates, ctx, origin) {
     const seen = new Set(str(vod.vod_play_from).split("$$$").map((x) => x.trim()).filter(Boolean));
     const froms = [...seen], urls = vod.vod_play_url ? str(vod.vod_play_url).split("$$$") : [];
     let added = 0;
-    const usable = (candidates || []).filter((x) => !isYoutubeWebItem(x) && (isMaccmsWebItem(x) || (isPanWebItem(x) && x.play_url) || isPlatformWebItem(x)));
+    const usable = (candidates || []).filter((x) => !isYoutubeWebItem(x) && !isYoukuWebItem(x) && (isMaccmsWebItem(x) || (isPanWebItem(x) && x.play_url) || isPlatformWebItem(x)));
     const tgByKey = new Map();
     for (const w of usable.filter(isPanWebItem)) {
       const key = panTitleKey(w.title) || w.canonical_url;
@@ -3274,7 +3293,7 @@ async function appendWebPlayLines(env, vod, candidates, ctx, origin) {
       lu.forEach((u, i) => {
         const from = (lf[i] || "网页线").trim();
         const isPanFrom = /^(阿里云盘|夸克网盘|百度网盘)$/.test(from);
-        if (!u.trim() || (seen.has(from) && !isPanFrom) || froms.length >= 12) return;
+        if (!u.trim() || isYoukuLine(from, u) || (seen.has(from) && !isPanFrom) || froms.length >= 12) return;
         // iOS 老版 parsePlayUrl 只保留含 .m3u8/.mp4 的线路（有直链线时 watch/分享线全被过滤，
         // 给这类集数地址加 zxys=.mp4 查询参数绕过过滤
         // （# 是集数分隔符不能用片段），watch/分享站忽略未知参数，链接本身不变。
@@ -3438,7 +3457,7 @@ async function autoCollectWebOnSearch(env, ctx, keyword) {
     // 搜春晚时网盘源额外采「历年春晚合集」（1983-2023 整场合集，补上游缺的年份）
     const kws = (isChunwanWd(kw) && (src.site_key === 'telegram' || src.site_key === 'wpzsou') && kw !== '历年春晚合集')
       ? [kw, '历年春晚合集']
-      : (kw === '潮剧' && (src.site_key === 'iqiyi' || src.site_key === 'youku'))
+      : (kw === '潮剧' && src.site_key === 'iqiyi')
         ? [kw, ...CHAOJU_CLASSICS, '潮剧演唱会'] : [kw]; // 搜潮剧顺带采经典剧名+演唱会种子，只扩爱奇艺+优酷两源守 D1
     for (const k of kws) {
       try {
@@ -4688,7 +4707,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v39" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v40" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
