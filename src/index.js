@@ -396,6 +396,66 @@ function liveLineRank(u) {
   } catch { r += 200; }
   return r;
 }
+
+// 建表时实测每台候选线延迟（2026-12-27 Lin 提速换台）：代理线走本站出口，
+// 在 Worker 里探的延迟就是代理播放的真实延迟。最快活线放第一（代理），
+// 死线（404/410/非播放列表）有替代就剔除，播放器不用等看门狗逐条试死线。
+// 只在列表缓存重建时探（2 小时一次、每台最多 4 线、16 并发、单线 2.5 秒封顶），D1 零增。
+async function probeLiveLine(env, rawUrl) {
+  const t0 = Date.now();
+  let current = rawUrl;
+  for (let hop = 0; hop <= 2; hop++) {
+    if (validateUpstreamUrl(current, env)) return { verdict: 'unknown', ms: 99999 };
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2000);
+    let res;
+    try {
+      res = await fetch(current, { redirect: 'manual', signal: ctrl.signal,
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'Accept': 'application/vnd.apple.mpegurl,*/*' } });
+    } catch (e) {
+      clearTimeout(timer);
+      const msg = String(e && e.message || e);
+      return { verdict: /dns|resolve|enotfound|getaddrinfo|name_not_resolved/i.test(msg) ? 'dead' : 'unknown', ms: 99999 };
+    }
+    if (res.status >= 300 && res.status < 400) {
+      clearTimeout(timer);
+      try { if (res.body) await res.body.cancel(); } catch {}
+      const loc = res.headers.get('Location');
+      if (!loc) return { verdict: 'unknown', ms: 99999 };
+      try { current = new URL(loc, current).toString(); } catch { return { verdict: 'unknown', ms: 99999 }; }
+      continue;
+    }
+    if (res.status === 404 || res.status === 410) { clearTimeout(timer); try { if (res.body) await res.body.cancel(); } catch {} return { verdict: 'dead', ms: 99999 }; }
+    if (!res.ok) { clearTimeout(timer); try { if (res.body) await res.body.cancel(); } catch {} return { verdict: 'unknown', ms: 99999 }; }
+    let text = '';
+    try { text = (await res.text()).slice(0, 4096); } catch {}
+    clearTimeout(timer);
+    if (!text.includes('#EXTM3U')) return { verdict: 'dead', ms: 99999 }; // 跳 expired.html 之类假活
+    return { verdict: 'ok', ms: Date.now() - t0 };
+  }
+  return { verdict: 'unknown', ms: 99999 };
+}
+async function orderLiveByProbe(env, chans) {
+  const byName = new Map();
+  for (const c of chans) { if (!byName.has(c.name)) byName.set(c.name, []); byName.get(c.name).push(c); }
+  const jobs = [];
+  for (const list of byName.values()) for (const c of list.slice(0, 4)) jobs.push(c);
+  for (let i = 0; i < jobs.length; i += 24) {
+    await Promise.all(jobs.slice(i, i + 24).map(async (c) => {
+      const r = await probeLiveLine(env, c.url).catch(() => ({ verdict: 'unknown', ms: 99999 }));
+      c._v = r.verdict; c._ms = r.ms;
+    }));
+  }
+  const out = [];
+  for (const list of byName.values()) {
+    const probed = list.slice(0, 4), rest = list.slice(4);
+    const rankV = (c) => c._v === 'ok' ? 0 : c._v === 'dead' ? 2 : 1;
+    probed.sort((a, b) => rankV(a) - rankV(b) || (a._ms || 99999) - (b._ms || 99999) || liveLineRank(a.url) - liveLineRank(b.url));
+    const alive = probed.filter((c) => c._v !== 'dead');
+    out.push(...(alive.length ? alive : probed), ...rest);
+  }
+  return out;
+}
 async function signedLiveUrl(env, origin, rawUrl, path, ttlSec) {
   const exp = Math.floor(Date.now() / 1000) + ttlSec;
   const u = b64urlEncode(rawUrl);
@@ -419,7 +479,7 @@ async function handleLivePlay(env, req, url) {
   const rawUrl = await verifyLiveSig(env, url);
   if (!rawUrl) return json({ error: "unauthorized" }, 401);
   try {
-    const { text, finalUrl } = await fetchPlaylistText(env, rawUrl);
+    const { text, finalUrl } = await fetchPlaylistText(env, rawUrl, 5000);
     if (!text.includes('#EXTM3U')) throw new Error('not a playlist');
     const isMaster = /#EXT-X-STREAM-INF/.test(text);
     const lines = [];
@@ -453,7 +513,7 @@ async function handleLiveSeg(env, req, url, ctx) {
   const cacheKey = new Request(url.origin + '/live-seg-cache?u=' + encodeURIComponent(rawUrl));
   try { const hit = await caches.default.match(cacheKey); if (hit) return hit; } catch {}
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 20000);
+  const timer = setTimeout(() => ctrl.abort(), 10000);
   let res;
   try {
     res = await fetch(rawUrl, {
@@ -491,16 +551,15 @@ function buildLiveM3u(chans) {
   }
   return out;
 }
-async function handleLive(env, req, url, ctx) {
+// 直播列表存 D1 一行（settings.live_cache_v6，txt+m3u 一起）：边缘缓存按机房存、
+// 命中不稳，探活重建要数秒不能让播放器等。读列表只读 1 行；超 2 小时先回旧表、
+// 后台重建（探活排序），下次拉就是新表。D1 写 1 行/2 小时，可忽略。
+async function buildLiveBodies(env, origin) {
   const cfg = await getLiveConfig(env);
-  const wantM3u = /\.m3u8?$/.test(url.pathname) || url.searchParams.get('format') === 'm3u';
-  const cacheKey = new Request(url.origin + '/live-cache-v5-' + (wantM3u ? 'm3u' : 'txt') + '?u=' + encodeURIComponent(cfg.upstream));
-  try { const hit = await caches.default.match(cacheKey); if (hit) return hit; } catch {}
-  if (validateUpstreamUrl(cfg.upstream, env)) return json({ error: '直播上游地址不合法' }, 500);
-  // 主源 + iptv-org + 范明明/米古并行拉，单源失败不拖垮整表
+  if (validateUpstreamUrl(cfg.upstream, env)) throw new Error('直播上游地址不合法');
   const fetchOne = async (u) => {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 15000);
+    const timer = setTimeout(() => ctrl.abort(), 12000);
     try {
       const r = await fetch(u, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: ctrl.signal, redirect: 'follow' });
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -510,10 +569,9 @@ async function handleLive(env, req, url, ctx) {
     } finally { clearTimeout(timer); }
   };
   const texts = await Promise.all([cfg.upstream, ...EXTRA_LIVE_UPSTREAMS].map(u => fetchOne(u).catch(() => '')));
-  if (!texts.some(t => t)) return json({ error: '直播列表拉取失败：全部上游不可达' }, 502);
-  const chans = filterLiveChannels(texts.flatMap(t => t ? parseLiveChannels(t) : []));
-  if (!chans.length) return json({ error: '直播上游里没找到凤凰/中央/广东频道' }, 502);
-  // 每台第一条改本站代理线（他家直连后端不通），其后保留最多 2 条直连备用
+  if (!texts.some(t => t)) throw new Error('直播列表拉取失败：全部上游不可达');
+  const chans = await orderLiveByProbe(env, filterLiveChannels(texts.flatMap(t => t ? parseLiveChannels(t) : [])));
+  if (!chans.length) throw new Error('直播上游里没找到凤凰/中央/广东频道');
   const outChans = [];
   const perName = new Map();
   for (const c of chans) {
@@ -521,13 +579,39 @@ async function handleLive(env, req, url, ctx) {
     if (n >= 3) continue;
     perName.set(c.name, n + 1);
     if (n === 0 && env.ADMIN_TOKEN) {
-      outChans.push({ name: c.name, url: await signedLiveUrl(env, url.origin, c.url, '/live/play.m3u8', 7 * 24 * 3600) });
-    } else outChans.push(c);
+      outChans.push({ name: c.name, url: await signedLiveUrl(env, origin, c.url, '/live/play.m3u8', 7 * 24 * 3600) });
+    } else outChans.push({ name: c.name, url: c.url });
   }
-  const body = wantM3u ? buildLiveM3u(outChans) : buildLiveTxt(outChans);
-  const out = new Response(body, { status: 200, headers: { 'Content-Type': wantM3u ? 'application/vnd.apple.mpegurl; charset=utf-8' : 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=21600', 'X-Robots-Tag': 'noindex, nofollow', 'Access-Control-Allow-Origin': '*' } });
-  try { const put = caches.default.put(cacheKey, out.clone()); if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put; } catch {}
-  return out;
+  return { at: Date.now(), txt: buildLiveTxt(outChans), m3u: buildLiveM3u(outChans) };
+}
+async function refreshLiveCache(env, origin) {
+  const bodies = await buildLiveBodies(env, origin);
+  await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('live_cache_v6', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')")
+    .bind(JSON.stringify(bodies)).run();
+  return bodies;
+}
+async function handleLive(env, req, url, ctx) {
+  const wantM3u = /\.m3u8?$/.test(url.pathname) || url.searchParams.get('format') === 'm3u';
+  const respond = (bodies) => new Response(wantM3u ? bodies.m3u : bodies.txt, {
+    status: 200,
+    headers: { 'Content-Type': wantM3u ? 'application/vnd.apple.mpegurl; charset=utf-8' : 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=7200', 'X-Robots-Tag': 'noindex, nofollow', 'Access-Control-Allow-Origin': '*' },
+  });
+  let cached = null;
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='live_cache_v6'").first();
+    if (row && row.value) cached = JSON.parse(row.value);
+  } catch {}
+  if (cached && cached.txt) {
+    if (Date.now() - (cached.at || 0) > 2 * 3600 * 1000 && ctx && ctx.waitUntil) {
+      ctx.waitUntil(refreshLiveCache(env, url.origin).catch(() => {}));
+    }
+    return respond(cached);
+  }
+  try {
+    return respond(await refreshLiveCache(env, url.origin));
+  } catch (e) {
+    return json({ error: String(e && e.message || e) }, 502);
+  }
 }
 // 六个平台的 flag 名（英文/中文都认，壳按 flag 匹配解析线路）
 const PLATFORM_PARSE_FLAGS = ['qiyi', 'iqiyi', '爱奇艺', 'qq', '腾讯', 'youku', '优酷', 'mgtv', '芒果', 'acfun', 'bilibili', '哔哩'];
@@ -641,7 +725,7 @@ function toVod(row, detail) {
 // 性能：列表/合并只查窄列，绝不 SELECT * 拉 raw_json/content/play_url 大字段（2026-12-18 线上 D1 过载 500 根因）
 const CMS_MAX_LIMIT = 30;
 const ITEM_LIST_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,actor,director,source_time,play_from,(play_url<>'') AS has_play,check_status,check_fails,checked_at";
-const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time,check_status,check_fails,checked_at";
+const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time,check_status,check_fails,checked_at,check_ms";
 const WEB_COLS = "id,source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,collected_at,updated_at,matched_source_id,matched_vod_id,matched_at,play_from,play_url,play_fetched_at";
 // ---------- 网页资料合并进 App 输出 ----------
 // 匹配：规范化片名（去空格/标点）相等 + 季数兼容（一方没写季数可配，第一季≠第二季）+ 年份兼容（都有则须相等）。
@@ -732,7 +816,7 @@ function hasUsableLine(r) {
 }
 // SQL 版「只有量子死线」判定（play_from 恰为量子两线且未探活通过）
 const UNUSABLE_SQL = "(play_from IN ('liangzi$$$lzm3u8','lzm3u8','liangzi') AND NOT (checked_at IS NOT NULL AND COALESCE(check_fails,0)=0 AND COALESCE(check_status,'')<>'dead' AND checked_at > datetime('now','-7 days')))";
-const RANK_ORDER_SQL = "(COALESCE(check_status,'')='dead' OR " + UNUSABLE_SQL + ") ASC, (COALESCE(check_fails,0)>0) ASC, (play_url='') ASC";
+const RANK_ORDER_SQL = "(COALESCE(check_status,'')='dead' OR " + UNUSABLE_SQL + ") ASC, (COALESCE(check_fails,0)>0) ASC, (play_url='') ASC, (check_ms IS NULL) ASC, check_ms ASC";
 // 年份数值化：year 是文本（可能带后缀/为空），只认 19xx/20xx 开头，其余记 0 排最后。
 // 表达式须与迁移 0014 的部分索引逐字一致，首页排序才走索引不扫全表（D1 省读）。
 const YEAR_SQL = "(CASE WHEN substr(trim(year),1,2) IN ('19','20') AND substr(trim(year),3,2) GLOB '[0-9][0-9]' THEN CAST(substr(trim(year),1,4) AS INTEGER) ELSE 0 END)";
@@ -1526,13 +1610,13 @@ function cleanMediaPlaylist(text, baseUrl) {
   out.push("#EXT-X-ENDLIST");
   return { text: out.join("\n") + "\n", removed, kept: allSegs.length - removed };
 }
-async function fetchPlaylistText(env, rawUrl) {
+async function fetchPlaylistText(env, rawUrl, timeoutMs) {
   let current = rawUrl;
   for (let hop = 0; hop <= 3; hop++) {
     const bad = validateUpstreamUrl(current, env);
     if (bad) throw new Error(bad);
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 10000);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs || 10000);
     try {
       const res = await fetch(current, {
         redirect: "manual", signal: ctrl.signal,
@@ -1572,7 +1656,7 @@ async function handleM3u8(env, req, url, ctx) {
   // 删缓存并 fail-open 回原地址让播放器快速换线，绝不拿旧缓存装活（2026-12-18 量子线已死还回缓存列表）
   const cacheKey = new Request(url.origin + "/m3u8-cache?u=" + u);
   try {
-    const { text, finalUrl } = await fetchPlaylistText(env, rawUrl);
+    const { text, finalUrl } = await fetchPlaylistText(env, rawUrl, 6000);
     let outText = null, removed = 0;
     if (/#EXT-X-STREAM-INF/.test(text)) {
       // master：variant 与 EXT-X-MEDIA 的 URI 都改走清洗端点
@@ -2024,13 +2108,15 @@ async function mergeSameTitleLines(env, row, vod) {
         if (!u.trim()) return;
         const from = (froms[i] || ("线路" + (i + 1))).trim();
         if (isSuspectLine(from) && !playVerified(r)) return; // 量子死线不输出，探活通过才放出
-        entries.push({ from, url: u, rank: playRank(r), m3u8: /\.m3u8(\?|$)/i.test(u) ? 0 : 1 });
+        entries.push({ from, url: u, rank: playRank(r), m3u8: /\.m3u8(\?|$)/i.test(u) ? 0 : 1, ms: playVerified(r) && Number(r.check_ms) > 0 ? Number(r.check_ms) : 99999 });
       });
     };
     collect(row); others.forEach(collect);
-    entries.sort((a, b) => a.rank - b.rank || a.m3u8 - b.m3u8);
+    // 死线（连续2次确认失效）有能播替代就直接不输出，播放器不用逐条等看门狗；全死才保留兜底
+    const usable = entries.filter((e) => e.rank < 3);
+    const ordered = (usable.length ? usable : entries).sort((a, b) => a.rank - b.rank || a.m3u8 - b.m3u8 || a.ms - b.ms);
     const seenFrom = new Set(), fromOut = [], urlOut = [];
-    for (const e of entries) {
+    for (const e of ordered) {
       if (seenFrom.has(e.from) || fromOut.length >= 6) continue;
       seenFrom.add(e.from); fromOut.push(e.from); urlOut.push(e.url);
     }
@@ -2240,8 +2326,9 @@ async function syncCronBatch(env) {
 
 
 // ---------- 播放源检测：Cron 分批抽查 m3u8 线路（无 m3u8 才查首线），明确失效连续2次标 dead ----------
-// 节奏：每轮(30分钟)最多30条（嫌疑/已dead优先复查10 + 最久没查20），日约1440次检测、
-// D1 写约1440行/天（只更新检测字段），4000条库约3天轮一遍。误杀防护：超时/403/405/5xx
+// 节奏（2026-12-27 收紧）：每 2 小时一轮 60 条（嫌疑优先复查 20 + 最久没查 40），日 720 条、
+// D1 写 720 行/天（写额度 0.7%）、读走 checked_at 索引约 1440 行/天，7733 条库约 11 天轮一遍、
+// 嫌疑线 2 小时内复查、连续 2 次确认当天标 dead。探活延迟存 check_ms 供详情排序。误杀防护：超时/403/405/5xx
 // 一律不算死（防盗链认 UA/Referer），只有 404/410/域名解析失败记失败，连续2次才 dead。
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 function firstPlayUrl(playUrl) {
@@ -2264,21 +2351,19 @@ function playLineUrls(playUrl) {
 async function probeItemPlay(env, playUrl) {
   const { m3u8, other } = playLineUrls(playUrl);
   const targets = m3u8.length ? m3u8.slice(0, 3) : other.slice(0, 1);
-  if (!targets.length) return "unknown";
-  let sawUnknown = false;
-  for (const u of targets) {
-    const v = await probePlayUrl(u, env);
-    if (v === "ok") return "ok";
-    if (v === "unknown") sawUnknown = true;
-  }
-  return sawUnknown ? "unknown" : "dead";
+  if (!targets.length) return { verdict: "unknown", ms: null };
+  const rs = await Promise.all(targets.map((u) => probePlayUrl(u, env).catch(() => ({ verdict: "unknown", ms: null }))));
+  const oks = rs.filter((r) => r.verdict === "ok");
+  if (oks.length) return { verdict: "ok", ms: Math.min(...oks.map((r) => r.ms || 99999)) };
+  return { verdict: rs.some((r) => r.verdict === "unknown") ? "unknown" : "dead", ms: null };
 }
 async function probePlayUrl(url, env) {
-  if (validateUpstreamUrl(url, env)) return "unknown";
+  if (validateUpstreamUrl(url, env)) return { verdict: "unknown", ms: null };
+  const t0 = Date.now();
   let current = url;
   for (let hop = 0; hop <= 3; hop++) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 6000);
+    const timer = setTimeout(() => ctrl.abort(), 4000);
     let res;
     try {
       res = await fetch(current, {
@@ -2286,26 +2371,39 @@ async function probePlayUrl(url, env) {
         headers: { "User-Agent": BROWSER_UA, "Range": "bytes=0-0", "Referer": new URL(current).origin + "/" },
       });
     } catch (e) {
+      clearTimeout(timer);
       const msg = String(e && e.message || e);
-      return /dns|resolve|enotfound|getaddrinfo|name_not_resolved/i.test(msg) ? "dead" : "unknown";
-    } finally { clearTimeout(timer); }
-    try { if (res.body) await res.body.cancel(); } catch {}
+      return { verdict: /dns|resolve|enotfound|getaddrinfo|name_not_resolved/i.test(msg) ? "dead" : "unknown", ms: null };
+    }
     if (res.status >= 300 && res.status < 400) {
+      clearTimeout(timer);
+      try { if (res.body) await res.body.cancel(); } catch {}
       const loc = res.headers.get("Location");
-      if (!loc) return "unknown";
-      try { current = new URL(loc, current).toString(); } catch { return "unknown"; }
-      if (validateUpstreamUrl(current, env)) return "unknown";
+      if (!loc) return { verdict: "unknown", ms: null };
+      try { current = new URL(loc, current).toString(); } catch { return { verdict: "unknown", ms: null }; }
+      if (validateUpstreamUrl(current, env)) return { verdict: "unknown", ms: null };
       continue;
     }
-    if (res.status === 404 || res.status === 410) return "dead";
-    if (res.status >= 200 && res.status < 300) return "ok";
-    return "unknown"; // 403/405/429/5xx 等不算死
+    if (res.status === 404 || res.status === 410) { clearTimeout(timer); try { if (res.body) await res.body.cancel(); } catch {} return { verdict: "dead", ms: null }; }
+    if (res.status >= 200 && res.status < 300) {
+      // m3u8 线回 200 但内容不是播放列表（跳 expired.html）= 假活，算死
+      if (/\.m3u8(\?|$)/i.test(url)) {
+        let text = "";
+        try { text = (await res.text()).slice(0, 4096); } catch {}
+        clearTimeout(timer);
+        if (text && !text.includes("#EXTM3U")) return { verdict: "dead", ms: null };
+      } else { clearTimeout(timer); try { if (res.body) await res.body.cancel(); } catch {} }
+      return { verdict: "ok", ms: Date.now() - t0 };
+    }
+    clearTimeout(timer);
+    try { if (res.body) await res.body.cancel(); } catch {}
+    return { verdict: "unknown", ms: null }; // 403/405/429/5xx 等不算死
   }
-  return "unknown";
+  return { verdict: "unknown", ms: null };
 }
 async function runPlayChecks(env, limit) {
-  const cap = clampInt(limit, 30, 1, 60);
-  const suspectCap = Math.min(10, cap);
+  const cap = clampInt(limit, 60, 1, 120);
+  const suspectCap = Math.min(20, cap);
   const cols = "id,play_url,check_status,check_fails";
   const suspect = await env.DB.prepare(
     "SELECT " + cols + " FROM items WHERE check_fails>0 ORDER BY checked_at ASC LIMIT ?"
@@ -2316,17 +2414,17 @@ async function runPlayChecks(env, limit) {
   ).bind(cap).all();
   const rows = [...(suspect.results || []), ...(rest.results || []).filter((r) => !seen.has(r.id))].slice(0, cap);
   let ok = 0, dead = 0, unknown = 0, newlyDead = 0;
-  for (let i = 0; i < rows.length; i += 5) {
-    await Promise.all(rows.slice(i, i + 5).map(async (row) => {
-      const verdict = await probeItemPlay(env, row.play_url);
+  for (let i = 0; i < rows.length; i += 10) {
+    await Promise.all(rows.slice(i, i + 10).map(async (row) => {
+      const { verdict, ms } = await probeItemPlay(env, row.play_url);
       let fails = Number(row.check_fails) || 0;
       let status = row.check_status || "";
       if (verdict === "ok") { ok++; fails = 0; status = ""; }
       else if (verdict === "dead") { dead++; fails += 1; if (fails >= 2 && status !== "dead") { status = "dead"; newlyDead++; } }
       else unknown++;
       try {
-        await env.DB.prepare("UPDATE items SET check_status=?, check_fails=?, checked_at=datetime('now') WHERE id=?")
-          .bind(status, fails, row.id).run();
+        await env.DB.prepare("UPDATE items SET check_status=?, check_fails=?, checked_at=datetime('now'), check_ms=COALESCE(?, check_ms) WHERE id=?")
+          .bind(status, fails, verdict === "ok" ? ms : null, row.id).run();
       } catch {}
     }));
   }
@@ -3961,7 +4059,7 @@ https://www.example.com/movie/456.html"></textarea>
 <pre id="logs">—</pre>
 <div class="row"><button class="btn" id="logPrev" type="button">上一页</button><span id="logPageInfo"></span><button class="btn" id="logNext" type="button">下一页</button></div>
 <h2 style="margin-top:18px">设置说明</h2>
-<p>定时采集：每 6 小时一轮（北京时间 2/8/14/20 点），每源先拉最新页+历年各一页+老库一页；播放检测在 23 点/5 点空档跑。初始口令存于 Worker secret ADMIN_TOKEN，后台改过的口令只存哈希，页面不回显明文。权利方投诉下架联系：${complaintLine()}（部署时填真实邮箱，违规源在上面停用即可下架。）</p>
+<p>定时采集：每 6 小时一轮（北京时间 2/8/14/20 点），每源先拉最新页+历年各一页+老库一页；播放检测每 2 小时跑一轮（死线当天确认、按延迟排线路）。初始口令存于 Worker secret ADMIN_TOKEN，后台改过的口令只存哈希，页面不回显明文。权利方投诉下架联系：${complaintLine()}（部署时填真实邮箱，违规源在上面停用即可下架。）</p>
 </div>
 <div class="card">
 <h2>修改管理口令</h2>
@@ -4477,7 +4575,7 @@ export default {
         // 采集+网页维护 6 小时一轮（2026-12-22 Lin 定：D1 日读约25%，加密到约50%），播放检测仍一天一次；其余轮次直接返回不查库。
         const slot = Math.floor((event && event.scheduledTime ? event.scheduledTime : Date.now()) / (30 * 60 * 1000));
         if (slot % 12 === 0) { await syncCronBatch(env); await runWebMaintenance(env); }
-        if (slot % 48 === 30 || slot % 48 === 42) await runPlayChecks(env, 40); // 北京 23 点/5 点空档各查 40 条（原 20 点与同步轮撞车且只查 20/天，6793 条从没查过）
+        if (slot % 4 === 2) await runPlayChecks(env, 60); // 每 2 小时查 60 条（与 6 小时采集轮错开），日 720 条
       } catch (e) {
         console.error("zxys-collect scheduled sync failed", e && e.message ? e.message : e);
       }
