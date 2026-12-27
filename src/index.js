@@ -1236,6 +1236,44 @@ function enrichRowWithWeb(row, webCandidates) {
 }
 // 潮剧分类页带平台网页卡：只出有播放线、未匹配到 items 的卡（匹配上的由 items 卡出、详情合并平台线，不重复）；
 // 同名多平台去重留最新。查询带 LIKE 扫 web_items（表小）且结果随列表缓存，D1 读克制。
+// 2026-12-27 Lin: 潮剧给老人看不会搜索，目录得能点全：同剧分场挨在一起按场次排，
+function chaojuGroup(title) {
+  const t = str(title);
+  const classic = CHAOJU_CLASSICS.find((c) => t.includes(c));
+  if (classic) return classic;
+  const m = t.match(/《([^》]{2,20})》/);
+  if (m) return m[1];
+  if (/演唱会|演唱汇/.test(t)) return "潮剧演唱会";
+  return t.replace(/^(广东|广东省)?(百花)?潮剧(院|团)?(一团|二团)?(演出)?/, "").slice(0, 12) || t;
+}
+function chaojuPart(title) {
+  const t = str(title);
+  const cn = { "一":1,"二":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9,"十":10,"十一":11,"十二":12,"十三":13,"十四":14,"十五":15,"十六":16,"十七":17,"十八":18,"十九":19,"二十":20 };
+  let base = 0;
+  if (/下集|下部/.test(t)) base = 100; else if (/中集|中部/.test(t)) base = 50;
+  const m = t.match(/第\s*([0-9]+|十一|十二|十三|十四|十五|十六|十七|十八|十九|二十|[一二三四五六七八九十])\s*[场集回幕]/);
+  if (m) return base + (/^[0-9]+$/.test(m[1]) ? parseInt(m[1],10) : (cn[m[1]] || 0));
+  const n = t.match(/(?:全剧|之|\s)([0-9]{1,2})(?:\s|$|《)/);
+  if (n) return base + parseInt(n[1],10);
+  if (/全剧终|剧终/.test(t)) return base + 90;
+  return base;
+}
+function sortChaojuVods(vods) {
+  const picByGroup = new Map();
+  for (const v of vods) { const g = chaojuGroup(v.vod_name); if (v.vod_pic && !picByGroup.has(g)) picByGroup.set(g, v.vod_pic); }
+  for (const v of vods) { const g = chaojuGroup(v.vod_name); if (!v.vod_pic && picByGroup.has(g)) v.vod_pic = picByGroup.get(g); if (!v.vod_sub) v.vod_sub = g; }
+  return vods.map((v,i)=>[v,i]).sort((a,b)=>{
+    const ga=chaojuGroup(a[0].vod_name), gb=chaojuGroup(b[0].vod_name);
+    const ia=CHAOJU_CLASSICS.indexOf(ga), ib=CHAOJU_CLASSICS.indexOf(gb);
+    const ra=ia>=0?ia:100, rb=ib>=0?ib:100;
+    if (ra!==rb) return ra-rb;
+    const gcmp = ga.localeCompare(gb, "zh");
+    if (gcmp) return gcmp;
+    const pcmp = chaojuPart(a[0].vod_name)-chaojuPart(b[0].vod_name);
+    if (pcmp) return pcmp;
+    return a[1]-b[1];
+  }).map(x=>x[0]);
+}
 async function queryChaojuWebCards(env, limit) {
   try {
     const classicCond = CHAOJU_CLASSICS.map(() => "title LIKE ?").join(" OR ");
@@ -1379,21 +1417,22 @@ async function queryMergedListFresh(env, sp) {
       // 潮剧分类：items 之外带上平台网页卡（爱奇艺/优酷等采进来的，点开走 789 解析线）
       const tParam = (sp.get("t") || sp.get("type") || sp.get("cat") || sp.get("category") || "").trim();
       const isChaojuCat = !wd && (tParam === "潮剧" || tParam === String(CATEGORY_IDS["潮剧"]));
-      let cards = isChaojuCat ? await queryChaojuWebCards(env, 60) : [];
+      let cards = isChaojuCat ? await queryChaojuWebCards(env, 300) : [];
       if (cards.length && yearFilter) cards = cards.filter((w) => extractYear(w.year) === yearFilter);
-      const f = Math.min(cards.length, limit);
       const q = await queryList(env, sp, {
         playableOnly: !wd,
-        ...(isChaojuCat ? { limit: page === 1 ? Math.max(0, limit - f) : limit, offset: page === 1 ? 0 : (limit - f) + (page - 2) * limit } : {}),
+        ...(isChaojuCat ? { limit: 300, offset: 0 } : {}),
       });
       const cands = await queryWebForRows(env, q.rows);
       const vods = q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false));
-      if (isChaojuCat && cards.length) {
+      if (isChaojuCat) {
+        // 目录合并翻页（2026-12-27 修：旧逻辑网页卡只出第一页、第2页起为空，57条只露出20条）
         const itemKeys = new Set(vods.map((v) => { const p = titleParts(v.vod_name); return (p.base || v.vod_name) + "|" + p.season; }));
-        const front = cards.filter((w) => { const p = titleParts(w.title); return !itemKeys.has((p.base || w.title) + "|" + p.season); })
-          .slice(0, page === 1 ? f : 0).map((w) => toWebVod(w, false));
-        const total2 = q.total + cards.length;
-        return { page, pagecount: limit ? Math.ceil(total2 / limit) : q.pagecount, limit, total: total2, list: [...front, ...vods].slice(0, limit) };
+        const cardVods = cards.filter((w) => { const p = titleParts(w.title); return !itemKeys.has((p.base || w.title) + "|" + p.season); })
+          .map((w) => { const v = toWebVod(w, false); if (w.play_from && !v.vod_remarks) v.vod_remarks = w.play_from; return v; });
+        const all = sortChaojuVods([...cardVods, ...vods]);
+        const total2 = all.length;
+        return { page, pagecount: limit ? Math.ceil(total2 / limit) : 0, limit, total: total2, list: all.slice((page - 1) * limit, page * limit) };
       }
       const total2 = q.total;
       return { page, pagecount: limit ? Math.ceil(total2 / limit) : q.pagecount, limit, total: total2, list: wd ? sortSearchVods(dedupeSearchVods(vods), wd) : dedupeSearchVods(vods) };
@@ -1482,12 +1521,8 @@ async function queryClasses(env) {
   } catch {}
   try { // 潮剧平台网页卡计数（未匹配的，匹配上的已在 items 计数里，不重复）
     const classicCond = CHAOJU_CLASSICS.map(() => "title LIKE ?").join(" OR ");
-    const wc = await env.DB.prepare(
-      "SELECT COUNT(*) AS c FROM web_items WHERE play_url <> '' AND COALESCE(matched_vod_id,'') = '' AND title NOT LIKE '%暗潮%' AND (" +
-      "media_type LIKE '%潮剧%' OR title LIKE '%潮剧%' OR title LIKE '%潮汕戏%' OR title LIKE '%潮州戏%' OR " + classicCond +
-      " OR (description LIKE '%潮剧%' AND play_from IN ('爱奇艺','腾讯视频','芒果TV','B站','AcFun')))"
-    ).bind(...CHAOJU_CLASSICS.map((c) => "%" + c + "%")).first();
-    if (wc && wc.c) counts.set("潮剧", (counts.get("潮剧") || 0) + wc.c);
+    const wcCards = await queryChaojuWebCards(env, 300); // 与目录同一套去重/过滤，计数不再虚高
+    if (wcCards.length) counts.set("潮剧", (counts.get("潮剧") || 0) + wcCards.length);
   } catch {}
   // 潮剧即使暂时 0 条也出分类（Lin 点名要的类，采集到了自动有数）；其余类无条目不出
   const cls = CATEGORY_ORDER.filter((c) => counts.get(c) > 0 || c === "潮剧")
@@ -4737,7 +4772,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v41" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v43" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
