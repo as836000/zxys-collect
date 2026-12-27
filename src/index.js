@@ -400,59 +400,132 @@ function liveLineRank(u) {
 // 建表时实测每台候选线延迟（2026-12-27 Lin 提速换台）：代理线走本站出口，
 // 在 Worker 里探的延迟就是代理播放的真实延迟。最快活线放第一（代理），
 // 死线（404/410/非播放列表）有替代就剔除，播放器不用等看门狗逐条试死线。
-// 只在列表缓存重建时探（2 小时一次、每台最多 4 线、16 并发、单线 2.5 秒封顶），D1 零增。
+// 只在列表缓存重建时探（2 小时一次、每台最多 4 线、24 并发、整线 4 秒封顶），D1 零增。
+// 排名分 = 到首分片响应头的总耗时（master 跟进 variant、再探末分片 Range 首字节，
+// 与播放器起播路径一致）；只探列表会把「列表快、分片慢/假活」的线排到第一。
+function parseMasterVariants(text, finalUrl) {
+  const out = [];
+  let pending = null;
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-STREAM-INF')) {
+      const attr = (k) => { const m = line.match(new RegExp(k + '=("[^"]+"|[^,]+)')); return m ? m[1].replace(/^"|"$/g, '') : ''; };
+      const res = attr('RESOLUTION').match(/(\d+)x(\d+)/i);
+      pending = {
+        bandwidth: parseInt(attr('BANDWIDTH'), 10) || 0,
+        avgBandwidth: parseInt(attr('AVERAGE-BANDWIDTH'), 10) || 0,
+        width: res ? parseInt(res[1], 10) : 0,
+        height: res ? parseInt(res[2], 10) : 0,
+        codecs: attr('CODECS'),
+        audio: attr('AUDIO'),
+      };
+    } else if (!line.startsWith('#') && pending) {
+      let abs = line;
+      try { abs = new URL(line, finalUrl).toString(); } catch {}
+      out.push({ ...pending, url: abs });
+      pending = null;
+    }
+  }
+  return out;
+}
+// 挑档：起播优先——非 HEVC 优先（老盒子/转译机兼容），码率封顶约 5Mbps 内挑最高
+// （分片不太大、首帧快，画质够电视看）；全超封顶挑最低码率；无码率信息挑 1080 内最高分辨率。
+function pickLiveVariant(variants) {
+  if (!variants || !variants.length) return null;
+  let pool = variants.filter((v) => !/hvc1|hev1/i.test(v.codecs || ''));
+  if (!pool.length) pool = variants;
+  const bw = (v) => v.avgBandwidth || v.bandwidth || 0;
+  const withBw = pool.filter((v) => bw(v) > 0);
+  if (withBw.length) {
+    const under = withBw.filter((v) => bw(v) <= 5000000 && (!v.height || v.height <= 1080));
+    if (under.length) return under.sort((a, b) => bw(b) - bw(a))[0];
+    return withBw.sort((a, b) => bw(a) - bw(b))[0];
+  }
+  const byRes = [...pool].sort((a, b) => (b.height || 0) - (a.height || 0));
+  return byRes.find((v) => v.height && v.height <= 1080) || byRes[0];
+}
+function liveMediaSegmentUrls(text, finalUrl) {
+  const out = [];
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    try { out.push(new URL(line, finalUrl).toString()); } catch {}
+  }
+  return out;
+}
 async function probeLiveLine(env, rawUrl) {
   const t0 = Date.now();
-  let current = rawUrl;
-  for (let hop = 0; hop <= 2; hop++) {
-    if (validateUpstreamUrl(current, env)) return { verdict: 'unknown', ms: 99999 };
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 2000);
-    let res;
-    try {
-      res = await fetch(current, { redirect: 'manual', signal: ctrl.signal,
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'Accept': 'application/vnd.apple.mpegurl,*/*' } });
-    } catch (e) {
-      clearTimeout(timer);
-      const msg = String(e && e.message || e);
-      return { verdict: /dns|resolve|enotfound|getaddrinfo|name_not_resolved/i.test(msg) ? 'dead' : 'unknown', ms: 99999 };
-    }
-    if (res.status >= 300 && res.status < 400) {
-      clearTimeout(timer);
-      try { if (res.body) await res.body.cancel(); } catch {}
-      const loc = res.headers.get('Location');
-      if (!loc) return { verdict: 'unknown', ms: 99999 };
-      try { current = new URL(loc, current).toString(); } catch { return { verdict: 'unknown', ms: 99999 }; }
-      continue;
-    }
-    if (res.status === 404 || res.status === 410) { clearTimeout(timer); try { if (res.body) await res.body.cancel(); } catch {} return { verdict: 'dead', ms: 99999 }; }
-    if (!res.ok) { clearTimeout(timer); try { if (res.body) await res.body.cancel(); } catch {} return { verdict: 'unknown', ms: 99999 }; }
-    let text = '';
-    try { text = (await res.text()).slice(0, 4096); } catch {}
-    clearTimeout(timer);
-    if (!text.includes('#EXTM3U')) return { verdict: 'dead', ms: 99999 }; // 跳 expired.html 之类假活
-    return { verdict: 'ok', ms: Date.now() - t0 };
+  const remain = () => 4000 - (Date.now() - t0);
+  let text, finalUrl;
+  try {
+    ({ text, finalUrl } = await fetchPlaylistText(env, rawUrl, 2000));
+  } catch (e) {
+    const msg = String(e && e.message || e);
+    if ((e && (e.dead || e.status === 404 || e.status === 410)) || /dns|resolve|enotfound|getaddrinfo|name_not_resolved/i.test(msg)) return { verdict: 'dead', ms: 99999 };
+    return { verdict: 'unknown', ms: 99999 };
   }
-  return { verdict: 'unknown', ms: 99999 };
+  if (!text.includes('#EXTM3U')) return { verdict: 'dead', ms: 99999 }; // 跳 expired.html 之类假活
+  // master 跟进所选 variant（与 handleLivePlay 同一挑档），探到 media 列表为止
+  for (let depth = 0; depth < 2 && /#EXT-X-STREAM-INF/.test(text); depth++) {
+    const v = pickLiveVariant(parseMasterVariants(text, finalUrl));
+    if (!v || remain() <= 300) return { verdict: 'unknown', ms: 99999 };
+    try {
+      const r = await fetchPlaylistText(env, v.url, Math.min(1500, remain()));
+      if (!r.text.includes('#EXTM3U')) return { verdict: 'unknown', ms: 99999 };
+      text = r.text; finalUrl = r.finalUrl;
+    } catch { return { verdict: 'unknown', ms: 99999 }; }
+  }
+  if (/#EXT-X-STREAM-INF/.test(text)) return { verdict: 'unknown', ms: 99999 };
+  const segs = liveMediaSegmentUrls(text, finalUrl);
+  if (!segs.length) return { verdict: 'unknown', ms: 99999 };
+  // 探末分片（播放器起播位置）首字节：Range 只取 64KB，拿到响应头即断，不下整片
+  const segUrl = segs[segs.length - 1];
+  if (validateUpstreamUrl(segUrl, env) || remain() <= 200) return { verdict: 'unknown', ms: 99999 };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), Math.min(2500, remain()));
+  let res;
+  try {
+    res = await fetch(segUrl, { redirect: 'follow', signal: ctrl.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'Accept': '*/*', 'Range': 'bytes=0-65535' } });
+  } catch {
+    clearTimeout(timer);
+    return { verdict: 'unknown', ms: 9000 + (Date.now() - t0) }; // 分片探不到：排活线后，不剔除
+  }
+  clearTimeout(timer);
+  const ttfb = Date.now() - t0;
+  try { if (res.body) await res.body.cancel(); } catch {}
+  if (res.ok || res.status === 206) return { verdict: 'ok', ms: ttfb };
+  return { verdict: 'unknown', ms: 9000 + ttfb };
 }
 async function orderLiveByProbe(env, chans) {
   const byName = new Map();
   for (const c of chans) { if (!byName.has(c.name)) byName.set(c.name, []); byName.get(c.name).push(c); }
+  const probeBatch = async (jobs) => {
+    for (let i = 0; i < jobs.length; i += 24) {
+      await Promise.all(jobs.slice(i, i + 24).map(async (c) => {
+        const r = await probeLiveLine(env, c.url).catch(() => ({ verdict: 'unknown', ms: 99999 }));
+        c._v = r.verdict; c._ms = r.ms;
+      }));
+    }
+  };
   const jobs = [];
   for (const list of byName.values()) for (const c of list.slice(0, 4)) jobs.push(c);
-  for (let i = 0; i < jobs.length; i += 24) {
-    await Promise.all(jobs.slice(i, i + 24).map(async (c) => {
-      const r = await probeLiveLine(env, c.url).catch(() => ({ verdict: 'unknown', ms: 99999 }));
-      c._v = r.verdict; c._ms = r.ms;
-    }));
+  await probeBatch(jobs);
+  // 前 4 条无一活线时补探其余候选（别让活线排在死线后被输出上限截掉）
+  const extra = [];
+  for (const list of byName.values()) {
+    if (list.length > 4 && !list.slice(0, 4).some((c) => c._v === 'ok')) extra.push(...list.slice(4));
   }
+  if (extra.length) await probeBatch(extra);
   const out = [];
   for (const list of byName.values()) {
-    const probed = list.slice(0, 4), rest = list.slice(4);
+    const probed = list.filter((c) => c._v), rest = list.filter((c) => !c._v);
     const rankV = (c) => c._v === 'ok' ? 0 : c._v === 'dead' ? 2 : 1;
     probed.sort((a, b) => rankV(a) - rankV(b) || (a._ms || 99999) - (b._ms || 99999) || liveLineRank(a.url) - liveLineRank(b.url));
     const alive = probed.filter((c) => c._v !== 'dead');
-    out.push(...(alive.length ? alive : probed), ...rest);
+    // 有活线剔死线；全死才保留死线垫底（上游换 token 后下轮自愈，台不消失）
+    out.push(...alive, ...rest, ...(alive.length || rest.length ? [] : probed));
   }
   return out;
 }
@@ -474,31 +547,90 @@ async function verifyLiveSig(env, url) {
   if (!/^https?:\/\//i.test(raw) || validateUpstreamUrl(raw, env)) return null;
   return raw;
 }
-// 直播列表代理：master 的 variant、media 的分片/KEY/MAP 全改走本站签名地址
+// 直播列表代理：master 服务端跟进所选 variant 直接回 media 列表（2026-12-27 Lin：
+// 别人直播快、我们站总转好几秒——原 master→variant→分片三段串行 Worker 跳，
+// 播放器要多等一整轮往返；跟进后只剩列表→分片两跳）。带独立音轨/字幕轨 URI 的
+// master 不能压平（会丢音轨），保持原样改写。跟进失败回退原 master，绝不播不了。
+// variant 地址 isolate 缓存 45 秒：播放中刷新列表免再拉 master；失效自动重拉。
+const liveVariantCache = new Map();
+async function rewriteLivePlaylist(env, origin, text, finalUrl, isMaster) {
+  // 超长 media 列表（个别线回几万行）裁到末 20 段：签名/解析都快，直播只看尾部
+  let bodyText = text;
+  if (!isMaster) {
+    const rawLines = text.split(/\r?\n/);
+    const segIdx = [];
+    rawLines.forEach((l, i) => { const t = l.trim(); if (t && !t.startsWith('#')) segIdx.push(i); });
+    if (segIdx.length > 40) {
+      const keepFromSeg = segIdx.length - 20;
+      // 保留段的起始行：段 URL 往前带上它的 EXTINF 等标签行（到上一段 URL 为止）
+      let start = segIdx[keepFromSeg];
+      while (start > 0) {
+        const prev = rawLines[start - 1].trim();
+        if (!prev || (prev.startsWith('#') && !/^#EXT-X-(VERSION|TARGETDURATION|MEDIA-SEQUENCE|PLAYLIST-TYPE|DISCONTINUITY-SEQUENCE|ENDLIST)/.test(prev))) start--;
+        else break;
+      }
+      const header = rawLines.slice(0, segIdx[0]).filter((l) => {
+        const t = l.trim();
+        return t && !t.startsWith('#EXTINF') && !t.startsWith('#EXT-X-PROGRAM-DATE-TIME') && !t.startsWith('#EXT-X-DISCONTINUITY');
+      }).map((l) => {
+        const m = l.trim().match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+        return m ? '#EXT-X-MEDIA-SEQUENCE:' + (parseInt(m[1], 10) + keepFromSeg) : l.trim();
+      });
+      bodyText = [...header, ...rawLines.slice(start).map((l) => l.trim()).filter(Boolean)].join('\n');
+    }
+  }
+  const jobs = [];
+  for (const rawLine of bodyText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#') && /URI="/.test(line)) {
+      const m = line.match(/URI="([^"]+)"/);
+      let abs = m[1];
+      try { abs = new URL(m[1], finalUrl).toString(); } catch {}
+      const path = isMaster ? '/live/play.m3u8' : '/live/seg.ts';
+      jobs.push(signedLiveUrl(env, origin, abs, path, 3600).then((p) => line.replace(/URI="[^"]+"/, 'URI="' + p + '"')));
+    } else if (!line.startsWith('#')) {
+      let abs = line;
+      try { abs = new URL(line, finalUrl).toString(); } catch {}
+      jobs.push(signedLiveUrl(env, origin, abs, isMaster ? '/live/play.m3u8' : '/live/seg.ts', 3600));
+    } else jobs.push(Promise.resolve(line));
+  }
+  const lines = await Promise.all(jobs); // 并行签名，段多时不串行等 HMAC
+  return lines.join('\n') + '\n';
+}
 async function handleLivePlay(env, req, url) {
   const rawUrl = await verifyLiveSig(env, url);
   if (!rawUrl) return json({ error: "unauthorized" }, 401);
   try {
-    const { text, finalUrl } = await fetchPlaylistText(env, rawUrl, 5000);
-    if (!text.includes('#EXTM3U')) throw new Error('not a playlist');
-    const isMaster = /#EXT-X-STREAM-INF/.test(text);
-    const lines = [];
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      if (line.startsWith('#') && /URI="/.test(line)) {
-        const m = line.match(/URI="([^"]+)"/);
-        let abs = m[1];
-        try { abs = new URL(m[1], finalUrl).toString(); } catch {}
-        const proxied = await signedLiveUrl(env, url.origin, abs, isMaster ? '/live/play.m3u8' : '/live/seg.ts', 3600);
-        lines.push(line.replace(/URI="[^"]+"/, 'URI="' + proxied + '"'));
-      } else if (!line.startsWith('#')) {
-        let abs = line;
-        try { abs = new URL(line, finalUrl).toString(); } catch {}
-        lines.push(await signedLiveUrl(env, url.origin, abs, isMaster ? '/live/play.m3u8' : '/live/seg.ts', 3600));
-      } else lines.push(line);
+    let text = null, finalUrl = null;
+    // 刷新快路：缓存的 variant 还新鲜就直拉 variant，省一次 master 上游往返
+    const cachedVar = liveVariantCache.get(rawUrl);
+    if (cachedVar && Date.now() - cachedVar.at < 45000) {
+      try {
+        const r = await fetchPlaylistText(env, cachedVar.url, 3000);
+        if (r.text.includes('#EXTM3U') && !/#EXT-X-STREAM-INF/.test(r.text)) { text = r.text; finalUrl = r.finalUrl; }
+      } catch {}
+      if (!text) liveVariantCache.delete(rawUrl);
     }
-    return new Response(lines.join("\n") + "\n", {
+    if (!text) {
+      ({ text, finalUrl } = await fetchPlaylistText(env, rawUrl, 3000)); // 3 秒拿不到列表判慢线，快速 fail-open 让播放器换线
+      if (!text.includes('#EXTM3U')) throw new Error('not a playlist');
+      // master 跟进：最多两层嵌套；独立音轨/字幕轨（EXT-X-MEDIA 带 URI）不压平
+      for (let depth = 0; depth < 2 && /#EXT-X-STREAM-INF/.test(text); depth++) {
+        if (/#EXT-X-MEDIA:[^\n]*URI="/.test(text)) break;
+        const v = pickLiveVariant(parseMasterVariants(text, finalUrl));
+        if (!v) break;
+        let r;
+        try { r = await fetchPlaylistText(env, v.url, 3000); } catch { break; }
+        if (!r.text.includes('#EXTM3U')) break;
+        if (liveVariantCache.size > 200) liveVariantCache.clear();
+        liveVariantCache.set(rawUrl, { url: v.url, at: Date.now() });
+        text = r.text; finalUrl = r.finalUrl;
+      }
+    }
+    const isMaster = /#EXT-X-STREAM-INF/.test(text);
+    const out = await rewriteLivePlaylist(env, url.origin, text, finalUrl, isMaster);
+    return new Response(out, {
       status: 200,
       headers: { "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8", "Cache-Control": "public, max-age=2", "Access-Control-Allow-Origin": "*" },
     });
@@ -506,32 +638,47 @@ async function handleLivePlay(env, req, url) {
     return new Response(null, { status: 302, headers: { Location: rawUrl, "Cache-Control": "no-store" } });
   }
 }
-// 直播分片代理：流式转发，边缘缓存 1 小时（分片不可变）
+// 直播分片代理：流式转发（拿到响应头立即回，不等整片下载），边缘缓存 1 小时（分片不可变）。
+// 透传 Content-Length/Content-Range/Accept-Ranges/ETag：播放器靠 CL 估缓冲、
+// 靠 Range 探片；缺头时会多等/整片下完才出画。Range 请求透传上游且不进缓存。
 async function handleLiveSeg(env, req, url, ctx) {
   const rawUrl = await verifyLiveSig(env, url);
   if (!rawUrl) return json({ error: "unauthorized" }, 401);
+  const range = req.headers.get('Range') || '';
   const cacheKey = new Request(url.origin + '/live-seg-cache?u=' + encodeURIComponent(rawUrl));
-  try { const hit = await caches.default.match(cacheKey); if (hit) return hit; } catch {}
+  if (!range && req.method === 'GET') {
+    try { const hit = await caches.default.match(cacheKey); if (hit) return hit; } catch {}
+  }
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 10000);
+  const timer = setTimeout(() => ctrl.abort(), 7000);
+  const upHeaders = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "Accept": "*/*" };
+  if (range) upHeaders['Range'] = range;
   let res;
   try {
-    res = await fetch(rawUrl, {
-      redirect: 'follow', signal: ctrl.signal,
-      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "Accept": "*/*" },
-    });
+    res = await fetch(rawUrl, { method: req.method === 'HEAD' ? 'HEAD' : 'GET', redirect: 'follow', signal: ctrl.signal, headers: upHeaders });
   } catch { clearTimeout(timer); return json({ error: "segment fetch failed" }, 502); }
-  clearTimeout(timer);
-  if (!res.ok || !res.body) return json({ error: "segment HTTP " + res.status }, 502);
-  const out = new Response(res.body, {
-    status: 200,
-    headers: {
-      "Content-Type": res.headers.get("Content-Type") || "video/mp2t",
-      "Cache-Control": "public, max-age=3600",
-      "Access-Control-Allow-Origin": "*",
-    },
-  });
-  try { const put = caches.default.put(cacheKey, out.clone()); if (ctx && ctx.waitUntil) ctx.waitUntil(put); } catch {}
+  clearTimeout(timer); // 只限响应头等待；body 流式转发不设总时限，慢网不截断
+  if ((!res.ok && res.status !== 206) || (req.method !== 'HEAD' && !res.body)) {
+    try { if (res.body) await res.body.cancel(); } catch {}
+    return json({ error: "segment HTTP " + res.status }, 502);
+  }
+  const headers = {
+    "Content-Type": res.headers.get("Content-Type") || "video/mp2t",
+    "Cache-Control": "public, max-age=3600",
+    "Access-Control-Allow-Origin": "*",
+  };
+  // 上游若带 Content-Encoding，Worker 已解码，CL/ETag 与解码后 body 对不上，不透传
+  const encoded = !!res.headers.get('Content-Encoding');
+  for (const h of ['Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag', 'Last-Modified']) {
+    if (encoded && (h === 'Content-Length' || h === 'ETag')) continue;
+    const v = res.headers.get(h);
+    if (v) headers[h] = v;
+  }
+  if (!headers['Accept-Ranges'] && res.status === 206) headers['Accept-Ranges'] = 'bytes';
+  const out = new Response(req.method === 'HEAD' ? null : res.body, { status: res.status, headers });
+  if (!range && req.method === 'GET' && res.status === 200) {
+    try { const put = caches.default.put(cacheKey, out.clone()); if (ctx && ctx.waitUntil) ctx.waitUntil(put); } catch {}
+  }
   return out;
 }
 function liveGroup(name) { return name.includes('凤凰') ? '凤凰' : GD_LIVE_RE.test(name) ? '广东地方' : '中央'; }
@@ -1624,13 +1771,32 @@ async function fetchPlaylistText(env, rawUrl, timeoutMs) {
       });
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get("Location");
+        try { if (res.body) await res.body.cancel(); } catch {}
         if (!loc) throw new Error("redirect without location");
         current = new URL(loc, current).toString();
         continue;
       }
       if (!res.ok) { const e = new Error("upstream HTTP " + res.status); e.status = res.status; throw e; }
-      const text = await res.text();
-      if (text.length > MAX_UPSTREAM_BYTES) throw new Error("playlist too large");
+      const ctype = (res.headers.get("Content-Type") || "").toLowerCase();
+      if (/^(video|audio|image)\//.test(ctype)) {
+        // 死线常跳 tokenerror.mp4 之类：立即判死，不下载整片拖慢换线
+        try { if (res.body) await res.body.cancel(); } catch {}
+        const e = new Error("not a playlist: " + ctype); e.dead = true; throw e;
+      }
+      let text = "";
+      if (res.body && res.body.getReader) {
+        const reader = res.body.getReader(); const dec = new TextDecoder(); let total = 0;
+        for (;;) {
+          const part = await reader.read(); if (part.done) break;
+          total += part.value.length;
+          if (total > MAX_UPSTREAM_BYTES) { try { await reader.cancel(); } catch {} throw new Error("playlist too large"); }
+          text += dec.decode(part.value, { stream: true });
+        }
+        text += dec.decode();
+      } else {
+        text = await res.text();
+        if (text.length > MAX_UPSTREAM_BYTES) throw new Error("playlist too large");
+      }
       return { text, finalUrl: current };
     } finally { clearTimeout(timer); }
   }
