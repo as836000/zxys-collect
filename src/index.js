@@ -2091,11 +2091,13 @@ async function syncSource(env, source, pagesWanted, opts) {
     } catch {}
     return { source_id: source.id, name: source.name, pages: 0, fetched: 0, upserted: 0, status, error: errorMsg, next_page: nextPage, started_at: started, finished_at: finished0 };
   }
+  // 同源本轮所有页先内存去重再一次入库（D1 省：少 batch 调用；未变行 upsert 的 WHERE 本就不写）
+  // collected 放 try 外：后面某一页超时，已拉到的页照样入库，不整轮丢弃
+  //（2026-12-27 实证：量子拉了 10 页 194 条、游标页超时，整轮入库 0）
+  const collected = new Map();
   try {
     const bad0 = validateUpstreamUrl(source.api_url, env);
     if (bad0) throw new Error("SSRF 防护拦截：" + bad0);
-    // 同源本轮所有页先内存去重再一次入库（D1 省：少 batch 调用；未变行 upsert 的 WHERE 本就不写）
-    const collected = new Map();
     const ingest = (rawList, onlyYear) => {
       fetched += rawList.length;
       for (const x of rawList.map(normalizeItem)) {
@@ -2107,10 +2109,15 @@ async function syncSource(env, source, pagesWanted, opts) {
     if (opts && opts.freshYears) {
       // 每轮先拉第 1 页最新（上游按更新时间排），再按年份历年各拉最新一页补齐（2026-12-26 Lin 定，别漏年），
       // 最后才翻游标老库页（下方循环）。年份范围与分类行一致：明年往前 10 年。
-      const first = await fetchUpstreamJson(buildUpstreamUrl(source, 1), env);
-      const plainTotal = extractTotal(first);
-      ingest(extractList(first), 0);
-      pagesDone += 1;
+      let plainTotal = 0;
+      try {
+        const first = await fetchUpstreamJson(buildUpstreamUrl(source, 1), env);
+        plainTotal = extractTotal(first);
+        ingest(extractList(first), 0);
+        pagesDone += 1;
+      } catch (e) {
+        if (!errorMsg) errorMsg = ("第1页最新拉取失败：" + (e && e.message ? e.message : String(e))).slice(0, 500);
+      }
       let yearIgnored = false; // 探测到 year 参数被忽略后，本轮剩余年份改 wd 兜底
       const maxY = new Date().getUTCFullYear() + 1;
       for (let y = maxY; y >= maxY - 9; y--) {
@@ -2138,7 +2145,14 @@ async function syncSource(env, source, pagesWanted, opts) {
     }
     for (let p = 0; p < pagesWanted; p++) {
       if (p > 0 || (opts && opts.freshYears)) await sleep(350);
-      const data = await fetchUpstreamJson(buildUpstreamUrl(source, lastPage), env);
+      let data;
+      try {
+        data = await fetchUpstreamJson(buildUpstreamUrl(source, lastPage), env);
+      } catch (e) {
+        // 游标页失败不推进 next_page，下轮重试这一页；已拉到的页下面照常入库
+        if (!errorMsg) errorMsg = ("游标页 " + lastPage + " 拉取失败：" + (e && e.message ? e.message : String(e))).slice(0, 500);
+        break;
+      }
       const rawList = extractList(data);
       const pagecount = extractPagecount(data);
       ingest(rawList, 0);
@@ -2149,11 +2163,14 @@ async function syncSource(env, source, pagesWanted, opts) {
       nextPage = lastPage;
       if (!rawList.length) { nextPage = thisPage + 1; break; }
     }
-    if (collected.size) upserted += await upsertItems(env, source.id, [...collected.values()]);
   } catch (e) {
-    status = "error";
-    errorMsg = (e && e.message ? e.message : String(e)).slice(0, 500);
+    if (!errorMsg) errorMsg = (e && e.message ? e.message : String(e)).slice(0, 500);
   }
+  if (collected.size) {
+    try { upserted += await upsertItems(env, source.id, [...collected.values()]); }
+    catch (e) { if (!errorMsg) errorMsg = ("入库失败：" + (e && e.message ? e.message : String(e))).slice(0, 500); }
+  }
+  if (!pagesDone) status = "error"; // 一页都没拉到才算整轮失败；部分失败 status 仍 ok、error 字段留痕
   const finished = new Date().toISOString();
   try {
     await env.DB.prepare("UPDATE sources SET next_page=?, last_sync_at=?, last_status=?, last_error=?, updated_at=datetime('now') WHERE id=?").bind(nextPage, finished, status, errorMsg, source.id).run();
@@ -3067,7 +3084,14 @@ async function runWebTask(env, taskId) {
     await env.DB.prepare("UPDATE collection_tasks SET status='success',finished_at=datetime('now'),error='' WHERE id=?").bind(taskId).run();
     mergedListCache.clear();
   } catch (e) {
-    const msg = String(e.message || e).slice(0, 1000); await env.DB.prepare("UPDATE collection_tasks SET status=CASE WHEN attempts<max_attempts THEN 'queued' ELSE 'failed' END,error=?,finished_at=datetime('now') WHERE id=?").bind(msg, taskId).run();
+    const msg = String(e.message || e).slice(0, 1000);
+    // 确定性无结果（该词该源就是没采到/没链接/被硬排除）重试也不会变，直接 failed 不回队列；
+    // 只有网络超时/5xx 等暂时性失败才按 attempts 重试。旧逻辑把无结果也回队列，
+    // 2026-12-27 实查 cf3 积压 queued 1084 条、备用 525 条，维护每轮只跑 2 条永远清不完，
+    // 还堵住新导入任务。成人硬排除不变。
+    const terminal = /没有采到|没有识别到详情页链接|没有成功采集到|不采集|未配置|域名之外|不存在或已停用|未入库/.test(msg);
+    const nextStatusSql = terminal ? "'failed'" : "CASE WHEN attempts<max_attempts THEN 'queued' ELSE 'failed' END";
+    await env.DB.prepare("UPDATE collection_tasks SET status=" + nextStatusSql + ",error=?,finished_at=datetime('now') WHERE id=?").bind(msg, taskId).run();
     if (task.source_id) await env.DB.prepare('UPDATE web_sources SET last_error=? WHERE id=?').bind(msg, task.source_id).run();
   }
 }
@@ -3124,7 +3148,7 @@ async function runWebMaintenance(env) {
   // 卡死的 running 任务（Worker 中途被杀）超过 30 分钟放回队列，避免永远堵住。
   try { await env.DB.prepare("UPDATE collection_tasks SET status='queued' WHERE status='running' AND started_at IS NOT NULL AND datetime(started_at, '+30 minutes') <= datetime('now')").run(); } catch {}
   // 每轮最多处理 2 个待办任务（每任务最多 20 网址），避免单次 Cron 占满 Worker 子请求预算。
-  const pending = await env.DB.prepare("SELECT id FROM collection_tasks WHERE status='queued' ORDER BY id LIMIT 2").all();
+  const pending = await env.DB.prepare("SELECT id FROM collection_tasks WHERE status='queued' ORDER BY attempts ASC, id ASC LIMIT 2").all();
   for (const row of (pending.results || [])) await runWebTask(env, row.id);
   // 到期来源按已入库详情页 URL 做轻量复查；每轮最多新建 2 个来源任务。
   const due = await env.DB.prepare("SELECT s.id FROM web_sources s WHERE s.enabled=1 AND COALESCE(s.site_key,'generic') NOT IN ('iqiyi','qq','youku','mgtv','bilibili','acfun','wpzsou','telegram') AND (s.last_collect_at IS NULL OR datetime(s.last_collect_at, '+' || s.interval_minutes || ' minutes') <= datetime('now')) AND EXISTS (SELECT 1 FROM web_items w WHERE w.source_id=s.id) AND NOT EXISTS (SELECT 1 FROM collection_tasks t WHERE t.source_id=s.id AND t.status IN ('queued','running')) ORDER BY COALESCE(s.last_collect_at,'1970-01-01') LIMIT 2").all();
@@ -4242,7 +4266,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v36" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v37" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
@@ -4261,11 +4285,12 @@ async function handleRequest(req, env, ctx) {
       const res = await handleCms(env, url, ctx);
       if (res.status === 200) {
         const ac = (url.searchParams.get("ac") || "").toLowerCase();
-        const ttl = url.searchParams.get("wd") ? 3600 : (ac === "detail" ? 600 : 21600); // D1降读2026-12-23：搜索缓存30分→1小时、详情5→10分钟（降级详情不缓存，新线最多晚10分钟）：搜索后异步采集的新线（网盘）别被旧缓存挡住（2026-12-20 流浪地球2 实证，各机房缓存不一致）
+        const isDetailReq = ac === "detail" || url.searchParams.get("ids") || url.searchParams.get("id");
+        let ttl = url.searchParams.get("wd") ? 1800 : (isDetailReq ? 600 : 3600); // 2026-12-27 优化：ids 详情原误入列表 6 小时缓存已修；列表 6h→1h、搜索 1h→30min，新片/新线更快露出，D1 靠 isolate 列表/分类/计数缓存兜底（昨日读 23% 在 50% 预算内）
         const body = await res.text();
         let cacheable = false;
         const ctype = res.headers.get("Content-Type") || "application/json; charset=utf-8";
-        try { cacheable = cmsCacheable && !res.headers.get("X-Zxys-Degraded") && (ctype.includes("xml") ? body.includes("<rss") : JSON.parse(body).code === 1); } catch {}
+        try { const parsed = ctype.includes("xml") ? null : JSON.parse(body); cacheable = cmsCacheable && !res.headers.get("X-Zxys-Degraded") && (ctype.includes("xml") ? body.includes("<rss") : parsed.code === 1); if (cacheable && parsed && !(parsed.list || []).length) ttl = 60; } catch {} // 空结果只缓存 60 秒：上游一时超时别把空搜索钉住半小时
         const cacheOut = new Response(body, { status: 200, headers: { "Content-Type": ctype, "Cache-Control": "public, max-age=" + ttl, "X-Robots-Tag": "noindex, nofollow", "Access-Control-Allow-Origin": "*" } });
         const out = new Response(body, { status: 200, headers: { "Content-Type": ctype, "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "Access-Control-Allow-Origin": "*" } });
         if (cacheable) {
@@ -4294,7 +4319,7 @@ export default {
         // 采集+网页维护 6 小时一轮（2026-12-22 Lin 定：D1 日读约25%，加密到约50%），播放检测仍一天一次；其余轮次直接返回不查库。
         const slot = Math.floor((event && event.scheduledTime ? event.scheduledTime : Date.now()) / (30 * 60 * 1000));
         if (slot % 12 === 0) { await syncCronBatch(env); await runWebMaintenance(env); }
-        if (slot % 48 === 24) await runPlayChecks(env, 20);
+        if (slot % 48 === 30 || slot % 48 === 42) await runPlayChecks(env, 40); // 北京 23 点/5 点空档各查 40 条（原 20 点与同步轮撞车且只查 20/天，6793 条从没查过）
       } catch (e) {
         console.error("zxys-collect scheduled sync failed", e && e.message ? e.message : e);
       }
