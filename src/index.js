@@ -817,7 +817,17 @@ function categoryById(id) {
 const CHAOJU_RE = /潮剧|潮汕戏|潮州戏/;
 // 2026-12-24 Lin 定潮剧分类填满：平台上有货（优酷搜潮剧 409 条、爱奇艺有苏六娘等），
 // 但分类页只出 items、平台网页卡不进分类，且经典剧名标题不含「潮剧」字样认不出类。
-const CHAOJU_CLASSICS = ["陈三五娘", "苏六娘", "龙井渡头"];
+const CHAOJU_CLASSICS = ["陈三五娘", "苏六娘", "龙井渡头", "五子挂帅", "玉堂春", "杜王斩子", "潇湘秋雨", "白兔记", "罗衫记", "三篙恨", "王莽篡位", "十仙庆寿", "一门三进士", "四郎探母", "辞郎洲", "荔镜记", "柴房会", "五女拜寿", "金花女", "审皇帝"];
+// 2026-12-27 Lin: 潮剧太少多扫点。爱奇艺潮剧多为 UGC 长视频(全剧分场/整场演出)，
+// 原只放行演唱会 UGC 所以分类只有个位数。现潮剧种子词放行 UGC 长视频：
+// 标题须有潮剧证据、时长>=10分钟、排唱段/伴奏/后台等碎片，成人硬排除不变。
+const CHAOJU_UGC_JUNK_RE = /(唱段|选段|伴奏|卡拉OK|曲谱|简谱|动态谱|后台|花絮|搞笑|片段|合辑|精选唱|独唱|清唱|PDF|曲剧|豫剧|越剧|黄梅戏|歌仔戏|梨园戏)/i;
+function isChaojuUgcTitle(title) {
+  const t = str(title);
+  if (/暗潮|潮汕剧情/.test(t) || CHAOJU_UGC_JUNK_RE.test(t)) return false;
+  if (CHAOJU_RE.test(t)) return true;
+  return CHAOJU_CLASSICS.some((c) => t.includes(c)) && /(潮剧院|潮剧团)/.test(t);
+}
 function isChaojuSeedWd(kw) { const k = str(kw).trim(); return CHAOJU_RE.test(k) || CHAOJU_CLASSICS.some((c) => k.includes(c)); }
 function isChaojuTitle(title) { const t = str(title); return CHAOJU_RE.test(t) || CHAOJU_CLASSICS.some((c) => t.includes(c)); }
 // 2026-12-24 Lin 问潮剧演唱会搜不进来：演唱会是平台 UGC 单视频（优酷 componentMap 1005、
@@ -1237,7 +1247,7 @@ async function queryChaojuWebCards(env, limit) {
     ).bind(...CHAOJU_CLASSICS.map((c) => "%" + c + "%"), limit).all();
     const seen = new Set(), out = [];
     for (const w of res.results || []) {
-      if (!w.title || isAdultWebMeta(w) || isYoutubeWebItem(w) || isYoukuWebItem(w) || !isChaojuWebItem(w)) continue;
+      if (!w.title || isAdultWebMeta(w) || isYoutubeWebItem(w) || isYoukuWebItem(w) || !isChaojuWebItem(w) || CHAOJU_UGC_JUNK_RE.test(w.title)) continue;
       const p = titleParts(w.title);
       const key = (p.base || w.title) + "|" + p.season;
       if (seen.has(key)) continue;
@@ -2977,9 +2987,17 @@ const meshCache = new Map();
 async function iqiyiMeshSearch(keyword) {
 const hit = meshCache.get(keyword);
 if (hit && Date.now() - hit.at < 600000) return hit.data;
-const data = await platformFetchJson(
-"https://mesh.if.iqiyi.com/portal/lw/search/homePageV3?key=" + encodeURIComponent(keyword) + "&current_page=1&pageNum=1",
+const pages = isChaojuSeedWd(keyword) ? [1, 2, 3] : [1]; // 潮剧多翻2页扫全，普通词只1页守额度
+let data = null;
+for (const pg of pages) {
+const d = await platformFetchJson(
+"https://mesh.if.iqiyi.com/portal/lw/search/homePageV3?key=" + encodeURIComponent(keyword) + "&current_page=" + pg + "&pageNum=" + pg,
 { referer: "https://so.iqiyi.com/", timeoutMs: 15000});
+const tpls = d && d.data && Array.isArray(d.data.templates) ? d.data.templates : [];
+if (!data) data = d;
+else if (data.data && Array.isArray(data.data.templates)) data.data.templates.push(...tpls);
+if (tpls.length < 10) break;
+}
 if (meshCache.size > 50) meshCache.clear();
 meshCache.set(keyword, { at: Date.now(), data});
 return data;
@@ -2989,16 +3007,16 @@ const out = [];
 const tpls = data && data.data && Array.isArray(data.data.templates)? data.data.templates: [];
 for (const t of tpls) {
 const isUgcTpl = Number(t.template) === 108;
-if (![101, 102, 103].includes(Number(t.template)) && !(isUgcTpl && isChaojuConcertWd(keyword))) continue;
+if (![101, 102, 103].includes(Number(t.template)) && !(isUgcTpl && isChaojuSeedWd(keyword))) continue;
 const a = t.albumInfo || {};
 const title = stripTags(a.title || "").trim();
 if (!title ||!siteIds.includes(str(a.siteId))) continue;
 const chaoSeed = isChaojuSeedWd(keyword);
-const chaoEvidence = !/暗潮/.test(title) && (CHAOJU_RE.test(title + " " + str(a.introduction) + " " + str(a.channel)) || isChaojuTitle(title));
-if (isUgcTpl) { // UGC 只收整场演唱会：标题双证据 + 时长>=20分钟，短片段/预告不要
-if (!isChaojuConcertTitle(title)) continue;
+const chaoEvidence = !/暗潮/.test(title) && CHAOJU_RE.test(title + " " + str(a.introduction) + " " + str(a.channel));
+if (isUgcTpl) { // UGC 收潮剧长视频：演唱会双证据>=20分钟；全剧/整场标题证据>=10分钟
 const dur = str(a.subscriptContent).split(":").reduce((acc, x) => acc * 60 + (parseInt(x, 10) || 0), 0);
-if (dur < 1200) continue;
+if (isChaojuConcertWd(keyword)) { if (!isChaojuConcertTitle(title) || dur < 1200) continue; }
+else if (!isChaojuUgcTitle(title) || dur < 600) continue;
 } else if (!titlesMatch(title, keyword) &&!title.includes(keyword) &&!(chaoSeed && chaoEvidence)) continue;
 if (ADULT_BLOCK_RE.test(title + " " + str(a.introduction))) continue;
 const eps = [];
@@ -3016,7 +3034,7 @@ image_url: str(a.img || a.imgH), description: str(a.introduction || a.brief),
 media_type: chaoSeed && chaoEvidence ? "潮剧" : str(a.channel).split(",")[0], year: (a.year && a.year.value) || a.releaseTime || "",
 director: people(a.directors), actors: people(a.actors), rating: a.score || "",
 playQipuId: a.playQipuId || a.qipuId || ""});
-if (out.length >= (chaoSeed ? 6 : 3)) break;
+if (out.length >= (chaoSeed ? 30 : 3)) break;
 }
 return out;
 }
@@ -3126,19 +3144,31 @@ const vg = groups.find((g) => g && g.result_type === "video");
 list = vg && Array.isArray(vg.data)? vg.data: [];
 }
 const eps = [];
+const chaoSeedB = isChaojuSeedWd(keyword);
 for (const v of list) {
 const title = stripTags(v.title || "").trim();
 if (!title ||!v.bvid || UGC_JUNK_RE.test(title) || ADULT_BLOCK_RE.test(title + " " + str(v.description))) continue;
+if (chaoSeedB && !isChaojuUgcTitle(title) && !isChaojuConcertTitle(title)) continue;
 const cwY = (keyword.match(/^(19|20)(\d{2})年?春晚$/) || [])[0] ? keyword.slice(0, 4) : "";
 const cwHit = cwY && title.includes(cwY) && /(春晚|春节联欢晚会)/.test(title);
-if (!title.includes(keyword) &&!titlesMatch(title, keyword) &&!cwHit) continue;
+if (!title.includes(keyword) &&!titlesMatch(title, keyword) &&!cwHit &&!chaoSeedB) continue;
 const dur = parseDurationSec(v.duration);
-if (cwHit ? dur < 1800 : (dur < 1200 &&!(titlesMatch(title, keyword) && dur >= 600))) continue;
-eps.push({ name: cleanEpName(title.replace(keyword, "").replace(/[《》\[\]]/g, " ").trim(), "正片"),
+if (cwHit ? dur < 1800 : chaoSeedB ? dur < 600 : (dur < 1200 &&!(titlesMatch(title, keyword) && dur >= 600))) continue;
+eps.push({ name: chaoSeedB ? title : cleanEpName(title.replace(keyword, "").replace(/[《》\[\]]/g, " ").trim(), "正片"),
 url: "https://www.bilibili.com/video/" + v.bvid, dur, pic: str(v.pic)});
-if (eps.length >= 8) break;
+if (eps.length >= (chaoSeedB ? 20 : 8)) break;
 }
 if (!eps.length) return [];
+if (chaoSeedB) { // B站潮剧每条独立成卡进分类，不合并成一张
+const outB = [];
+for (const e of eps) {
+const rB = await savePlatformItem(env, source, { title: e.name, eps: [{ name: "正片", url: e.url }],
+canonical: e.url, image_url: e.pic ? "https:" + e.pic.replace(/^https?:/, "") : "",
+description: "B站潮剧长视频", media_type: "潮剧", year: "", director: "", actors: "", rating: "" }, taskId);
+if (rB) outB.push(rB);
+}
+return outB;
+}
 const cwY2 = (keyword.match(/^(19|20)(\d{2})年?春晚$/) || [])[0] ? keyword.slice(0, 4) : "";
 const r = await savePlatformItem(env, source, { title: cwY2 ? cwY2 + "年中央电视台春节联欢晚会" : keyword, eps,
 canonical: "https://search.bilibili.com/all?keyword=" + encodeURIComponent(keyword),
@@ -3457,8 +3487,8 @@ async function autoCollectWebOnSearch(env, ctx, keyword) {
     // 搜春晚时网盘源额外采「历年春晚合集」（1983-2023 整场合集，补上游缺的年份）
     const kws = (isChunwanWd(kw) && (src.site_key === 'telegram' || src.site_key === 'wpzsou') && kw !== '历年春晚合集')
       ? [kw, '历年春晚合集']
-      : (kw === '潮剧' && src.site_key === 'iqiyi')
-        ? [kw, ...CHAOJU_CLASSICS, '潮剧演唱会'] : [kw]; // 搜潮剧顺带采经典剧名+演唱会种子，只扩爱奇艺+优酷两源守 D1
+      : (kw === '潮剧' && (src.site_key === 'iqiyi' || src.site_key === 'bilibili'))
+        ? [kw, '潮剧全剧', '潮剧演唱会', '广东潮剧院', ...CHAOJU_CLASSICS] : [kw]; // 搜潮剧顺带批量采剧名种子，只扩爱奇艺+B站守 D1
     for (const k of kws) {
       try {
         // 网盘分享死得快：TG/智搜同词 12 小时重采换新分享（2026-12-23 D1降读由6小时放宽），其余源仍 24 小时守额度
@@ -4707,7 +4737,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v40" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v41" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
