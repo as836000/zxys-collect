@@ -778,12 +778,13 @@ function sortSearchVods(list, wd) {
   return (list || []).map((v, i) => [rank(v), i, v]).sort((a, b) => a[0] - b[0] || (isChunwanWd(wd) ? (parseInt(b[2].vod_year, 10) || 0) - (parseInt(a[2].vod_year, 10) || 0) : 0) || a[1] - b[1]).map((x) => x[2]);
 }
 function dedupeSearchVods(list) {
-  const seen = new Set(), out = [];
+  const seen = new Map(), out = [];
   for (const v of list || []) {
     const p = titleParts(v.vod_name || "");
     const key = p.base ? p.base + "|" + p.season + "|" + extractYear(v.vod_year) : "id:" + v.vod_id;
-    if (seen.has(key)) continue;
-    seen.add(key); out.push(v);
+    const kept = seen.get(key);
+    if (kept) { if (!kept.vod_pic && v.vod_pic) kept.vod_pic = v.vod_pic; continue; } // 海报兜底：留下的没图就借同名那条的
+    seen.set(key, v); out.push(v);
   }
   return out;
 }
@@ -1042,7 +1043,7 @@ async function queryList(env, sp, opts = {}) {
   const countKey = where + "|" + binds.join(",");
   const cachedCount = countCache.get(countKey);
   try {
-    if (qOffset === 0 && rows.length < qLimit) {
+    if (qOffset === 0 && opts.limit === undefined && rows.length < qLimit) { // 多拉去重时不能拿本页行数当总数
       total = rows.length; // 第一页没装满，不用 COUNT 全表扫
     } else if (cachedCount && Date.now() - cachedCount.at < 21600000) {
       total = cachedCount.total;
@@ -1084,9 +1085,10 @@ async function queryMergedListFresh(env, sp) {
     // 同年能播优先+更新时间；网页资料只做海报等补全，不再插队打乱年份顺序。
     // 分类页（hasFilter）与搜索（wd）保持原排序，不被年份打乱。
     if (!wd && !hasFilter) {
-      const q = await queryList(env, sp, { playableOnly: true, yearOrder: true });
+      // 多拉 20 条再同名去重截回一页，首页不再同名重复占格（total 为库内符合条数、含同名多源）
+      const q = await queryList(env, sp, { playableOnly: true, yearOrder: true, limit: limit + 20, offset: (page - 1) * limit });
       const cands = await queryWebForRows(env, q.rows);
-      const vods = q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false));
+      const vods = dedupeSearchVods(q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false))).slice(0, limit);
       return { page, pagecount: q.pagecount, limit, total: q.total, list: vods };
     }
     if (hasFilter) {
@@ -1110,7 +1112,7 @@ async function queryMergedListFresh(env, sp) {
         return { page, pagecount: limit ? Math.ceil(total2 / limit) : q.pagecount, limit, total: total2, list: [...front, ...vods].slice(0, limit) };
       }
       const total2 = q.total;
-      return { page, pagecount: limit ? Math.ceil(total2 / limit) : q.pagecount, limit, total: total2, list: wd ? sortSearchVods(dedupeSearchVods(vods), wd) : vods };
+      return { page, pagecount: limit ? Math.ceil(total2 / limit) : q.pagecount, limit, total: total2, list: wd ? sortSearchVods(dedupeSearchVods(vods), wd) : dedupeSearchVods(vods) };
     }
     let cands = await queryWebCandidates(env, wd, limit + 10);
     if (yearFilter) cands = cands.filter((w) => extractYear(w.year) === yearFilter);
@@ -3030,6 +3032,21 @@ async function collectOneWebUrl(env, source, url, taskId, keyword) {
   await env.DB.prepare("INSERT INTO collection_logs (task_id,source_id,url,status,title,message) VALUES (?,?,?,'success',?,'网页资料已更新')").bind(taskId, source.id, page.finalUrl, meta.title).run();
   return { url: page.finalUrl, title: meta.title };
 }
+// 任务/日志原因中文化：英文原始错误翻成人话，原文保留在括号里方便排查
+function zhReason(msg) {
+  let m = str(msg).trim();
+  const rules = [
+    [/the operation was aborted|aborterror|aborted/i, '请求超时被中断（下轮自动重试）'],
+    [/timeout|timed out/i, '请求超时（下轮自动重试）'],
+    [/fetch failed|network|econnreset|socket/i, '网络连接失败（下轮自动重试）'],
+    [/http\s*403|status\s*403/i, '对方站拒绝访问（403，可能被风控）'],
+    [/http\s*404|status\s*404/i, '对方站页面不存在（404）'],
+    [/http\s*5\d\d|status\s*5\d\d/i, '对方站服务器错误（5xx，下轮自动重试）'],
+    [/search failed/i, '搜索采集失败'],
+  ];
+  for (const [re, zh] of rules) if (re.test(m)) return zh + '（原文：' + m.slice(0, 200) + '）';
+  return m;
+}
 async function runWebTask(env, taskId) {
   const task = await env.DB.prepare("SELECT * FROM collection_tasks WHERE id=?").bind(taskId).first(); if (!task || task.status === 'success') return;
   await env.DB.prepare("UPDATE collection_tasks SET status='running',started_at=datetime('now'),attempts=attempts+1 WHERE id=?").bind(taskId).run();
@@ -3078,7 +3095,7 @@ async function runWebTask(env, taskId) {
     const allUrls = [...new Set(urls.map((x) => str(x).trim()).filter(Boolean))].slice(0, 100);
     const batch = allUrls.slice(0, 20); const rest = allUrls.slice(20);
     if (rest.length) await env.DB.prepare("INSERT INTO collection_tasks (source_id,task_type,payload) VALUES (?,'import',?)").bind(source.id, JSON.stringify({ urls: rest, keyword: payload.keyword || '' })).run();
-    const results = []; for (const u of batch) { try { results.push(await collectOneWebUrl(env, source, u, taskId, payload.keyword || '')); } catch (e) { await env.DB.prepare("INSERT INTO collection_logs (task_id,source_id,url,status,message) VALUES (?,?,?,'failed',?)").bind(taskId, source.id, String(u).slice(0, 2000), String(e.message || e).slice(0, 1000)).run(); } await sleep(250); }
+    const results = []; for (const u of batch) { try { results.push(await collectOneWebUrl(env, source, u, taskId, payload.keyword || '')); } catch (e) { await env.DB.prepare("INSERT INTO collection_logs (task_id,source_id,url,status,message) VALUES (?,?,?,'failed',?)").bind(taskId, source.id, String(u).slice(0, 2000), zhReason(e.message || e).slice(0, 1000)).run(); } await sleep(250); }
     if (!results.length && !rest.length) throw new Error('本任务没有成功采集到影视资料');
     await env.DB.prepare("UPDATE web_sources SET last_collect_at=datetime('now'),last_error='',updated_at=datetime('now') WHERE id=?").bind(source.id).run();
     await env.DB.prepare("UPDATE collection_tasks SET status='success',finished_at=datetime('now'),error='' WHERE id=?").bind(taskId).run();
@@ -3090,9 +3107,17 @@ async function runWebTask(env, taskId) {
     // 2026-12-27 实查 cf3 积压 queued 1084 条、备用 525 条，维护每轮只跑 2 条永远清不完，
     // 还堵住新导入任务。成人硬排除不变。
     const terminal = /没有采到|没有识别到详情页链接|没有成功采集到|不采集|未配置|域名之外|不存在或已停用|未入库/.test(msg);
+    const zh = zhReason(msg);
     const nextStatusSql = terminal ? "'failed'" : "CASE WHEN attempts<max_attempts THEN 'queued' ELSE 'failed' END";
-    await env.DB.prepare("UPDATE collection_tasks SET status=" + nextStatusSql + ",error=?,finished_at=datetime('now') WHERE id=?").bind(msg, taskId).run();
-    if (task.source_id) await env.DB.prepare('UPDATE web_sources SET last_error=? WHERE id=?').bind(msg, task.source_id).run();
+    await env.DB.prepare("UPDATE collection_tasks SET status=" + nextStatusSql + ",error=?,finished_at=datetime('now') WHERE id=?").bind(zh, taskId).run();
+    if (task.source_id) await env.DB.prepare('UPDATE web_sources SET last_error=? WHERE id=?').bind(zh, task.source_id).run();
+    // 失败也写一条日志：带站名靠 source_id 关联、剧名/关键词进 title，后台一眼看出哪个站搜什么失败
+    try {
+      const pl = JSON.parse(task.payload || '{}');
+      const kwTitle = str(pl.keyword || (Array.isArray(pl.urls) ? pl.urls[0] : '') || '').slice(0, 200);
+      await env.DB.prepare("INSERT INTO collection_logs (task_id,source_id,url,status,title,message) VALUES (?,?,?,'failed',?,?)")
+        .bind(taskId, task.source_id || 0, '', kwTitle, zh.slice(0, 1000)).run();
+    } catch {}
   }
 }
 async function queueWebTask(env, ctx, sourceId, type, payload) {
@@ -3244,13 +3269,13 @@ async function handleAdmin(env, req, url, ctx) {
     return json(await queueWebTask(env,ctx,sourceId,'search',{keyword}),202);
   }
   if (path === "/api/admin/web-items" && method === "GET") {
-    const q=str(url.searchParams.get('q')).trim().slice(0,100); const limit=clampInt(url.searchParams.get('limit'),50,1,100); const noAdult="w.title NOT LIKE '%成人%' AND w.title NOT LIKE '%伦理%' AND w.title NOT LIKE '%三级%' AND w.title NOT LIKE '%色情%' AND w.title NOT LIKE '%情色%' AND w.description NOT LIKE '%成人%' AND w.description NOT LIKE '%伦理%' AND w.description NOT LIKE '%三级%' AND w.description NOT LIKE '%色情%' AND w.description NOT LIKE '%情色%'"; const r=q ? await env.DB.prepare('SELECT w.*,s.name AS source_name FROM web_items w JOIN web_sources s ON s.id=w.source_id WHERE ('+noAdult+') AND (instr(lower(COALESCE(w.title,"")),lower(?))>0 OR instr(lower(COALESCE(w.description,"")),lower(?))>0) ORDER BY w.updated_at DESC LIMIT ?').bind(q,q,limit).all() : await env.DB.prepare('SELECT w.*,s.name AS source_name FROM web_items w JOIN web_sources s ON s.id=w.source_id WHERE '+noAdult+' ORDER BY w.updated_at DESC LIMIT ?').bind(limit).all(); return json({items:r.results||[]});
+    const q=str(url.searchParams.get('q')).trim().slice(0,100); const limit=clampInt(url.searchParams.get('limit'),20,1,50); const page=clampInt(url.searchParams.get('page'),1,1,10000); const off=(page-1)*limit; const noAdult="w.title NOT LIKE '%成人%' AND w.title NOT LIKE '%伦理%' AND w.title NOT LIKE '%三级%' AND w.title NOT LIKE '%色情%' AND w.title NOT LIKE '%情色%' AND w.description NOT LIKE '%成人%' AND w.description NOT LIKE '%伦理%' AND w.description NOT LIKE '%三级%' AND w.description NOT LIKE '%色情%' AND w.description NOT LIKE '%情色%'"; const cols='w.id,w.source_id,w.canonical_url,w.title,w.description,w.image_url,w.year,w.updated_at,s.name AS source_name'; const r=q ? await env.DB.prepare('SELECT '+cols+' FROM web_items w JOIN web_sources s ON s.id=w.source_id WHERE ('+noAdult+') AND (instr(lower(COALESCE(w.title,"")),lower(?))>0 OR instr(lower(COALESCE(w.description,"")),lower(?))>0) ORDER BY w.updated_at DESC,w.id DESC LIMIT ? OFFSET ?').bind(q,q,limit+1,off).all() : await env.DB.prepare('SELECT '+cols+' FROM web_items w JOIN web_sources s ON s.id=w.source_id WHERE '+noAdult+' ORDER BY w.updated_at DESC,w.id DESC LIMIT ? OFFSET ?').bind(limit+1,off).all(); const rows=r.results||[]; return json({items:rows.slice(0,limit),page,has_more:rows.length>limit});
   }
   if (path === "/api/admin/web-tasks" && method === "GET") {
-    const limit=clampInt(url.searchParams.get('limit'),50,1,100); const r=await env.DB.prepare('SELECT * FROM collection_tasks ORDER BY id DESC LIMIT ?').bind(limit).all(); return json({tasks:r.results||[]});
+    const q=str(url.searchParams.get('q')).trim().slice(0,100); const limit=clampInt(url.searchParams.get('limit'),20,1,50); const page=clampInt(url.searchParams.get('page'),1,1,10000); const off=(page-1)*limit; const base='SELECT t.id,t.source_id,t.task_type,t.payload,t.status,t.attempts,t.error,t.created_at,t.finished_at,COALESCE(s.name,\'未知站\') AS source_name FROM collection_tasks t LEFT JOIN web_sources s ON s.id=t.source_id'; const r=q ? await env.DB.prepare(base+' WHERE instr(lower(COALESCE(t.payload,"")),lower(?))>0 OR instr(lower(COALESCE(t.error,"")),lower(?))>0 OR instr(lower(COALESCE(s.name,"")),lower(?))>0 ORDER BY t.id DESC LIMIT ? OFFSET ?').bind(q,q,q,limit+1,off).all() : await env.DB.prepare(base+' ORDER BY t.id DESC LIMIT ? OFFSET ?').bind(limit+1,off).all(); const rows=r.results||[]; return json({tasks:rows.slice(0,limit),page,has_more:rows.length>limit});
   }
   if (path === "/api/admin/web-logs" && method === "GET") {
-    const limit=clampInt(url.searchParams.get('limit'),50,1,100); const r=await env.DB.prepare('SELECT * FROM collection_logs ORDER BY id DESC LIMIT ?').bind(limit).all(); return json({logs:r.results||[]});
+    const q=str(url.searchParams.get('q')).trim().slice(0,100); const limit=clampInt(url.searchParams.get('limit'),20,1,50); const page=clampInt(url.searchParams.get('page'),1,1,10000); const off=(page-1)*limit; const base='SELECT l.id,l.task_id,l.source_id,l.url,l.status,l.title,l.message,l.created_at,COALESCE(s.name,\'未知站\') AS source_name FROM collection_logs l LEFT JOIN web_sources s ON s.id=l.source_id'; const r=q ? await env.DB.prepare(base+' WHERE instr(lower(COALESCE(l.title,"")),lower(?))>0 OR instr(lower(COALESCE(l.message,"")),lower(?))>0 OR instr(lower(COALESCE(s.name,"")),lower(?))>0 ORDER BY l.id DESC LIMIT ? OFFSET ?').bind(q,q,q,limit+1,off).all() : await env.DB.prepare(base+' ORDER BY l.id DESC LIMIT ? OFFSET ?').bind(limit+1,off).all(); const rows=r.results||[]; return json({logs:rows.slice(0,limit),page,has_more:rows.length>limit});
   }
   if (path === "/api/admin/live" && method === "GET") {
     const cfg = await getLiveConfig(env);
@@ -3271,8 +3296,11 @@ async function handleAdmin(env, req, url, ctx) {
     const srcRow = await env.DB.prepare("SELECT COUNT(*) AS c, SUM(CASE WHEN enabled=1 THEN 1 ELSE 0 END) AS en FROM sources").first();
     const typeRow = await env.DB.prepare("SELECT COUNT(DISTINCT type_name) AS c FROM items WHERE type_name <> ''").first();
     const sub = await getSubRecord(env);
+    const webRow = await env.DB.prepare("SELECT COUNT(*) AS c, SUM(CASE WHEN enabled=1 THEN 1 ELSE 0 END) AS en FROM web_sources").first().catch(() => null);
     return json({
       items: itemsRow ? itemsRow.c : 0,
+      web_sources: webRow ? webRow.c : 0,
+      enabled_web_sources: webRow && webRow.en ? webRow.en : 0,
       sources: srcRow ? srcRow.c : 0,
       enabled_sources: srcRow && srcRow.en ? srcRow.en : 0,
       types: typeRow ? typeRow.c : 0,
@@ -3380,12 +3408,15 @@ async function handleAdmin(env, req, url, ctx) {
   }
 
   if (path === "/api/admin/sync-logs" && method === "GET") {
-    const limit = clampInt(url.searchParams.get("limit"), 20, 1, 100);
+    const limit = clampInt(url.searchParams.get("limit"), 20, 1, 50);
+    const page = clampInt(url.searchParams.get("page"), 1, 1, 10000);
     const sid = clampInt(url.searchParams.get("source_id"), 0, 0, 2147483647);
+    const base = "SELECT l.*,COALESCE(s.name,'未知源') AS source_name FROM sync_logs l LEFT JOIN sources s ON s.id=l.source_id";
     let res;
-    if (sid > 0) res = await env.DB.prepare("SELECT * FROM sync_logs WHERE source_id=? ORDER BY id DESC LIMIT ?").bind(sid, limit).all();
-    else res = await env.DB.prepare("SELECT * FROM sync_logs ORDER BY id DESC LIMIT ?").bind(limit).all();
-    return json({ logs: res.results || [] });
+    if (sid > 0) res = await env.DB.prepare(base + " WHERE l.source_id=? ORDER BY l.id DESC LIMIT ? OFFSET ?").bind(sid, limit + 1, (page - 1) * limit).all();
+    else res = await env.DB.prepare(base + " ORDER BY l.id DESC LIMIT ? OFFSET ?").bind(limit + 1, (page - 1) * limit).all();
+    const rows = res.results || [];
+    return json({ logs: rows.slice(0, limit), page, has_more: rows.length > limit });
   }
   return json({ error: "未知管理接口" }, 404);
 }
@@ -3630,8 +3661,9 @@ function showSkel(){
 }
 function card(it){
   var d=el('div','card');
-  if(it.vod_pic){ var img=document.createElement('img'); img.src=it.vod_pic; img.alt=it.vod_name||''; img.loading='lazy'; img.onerror=function(){ var n=el('div','nopic','暂无海报'); img.parentNode.replaceChild(n,img); }; d.appendChild(img); }
-  else d.appendChild(el('div','nopic','暂无海报'));
+  var picFallback=function(){ var n=el('div','nopic',(it.vod_name||'暂无海报').slice(0,12)); n.style.padding='10px'; n.style.textAlign='center'; n.style.wordBreak='break-all'; return n; };
+  if(it.vod_pic){ var img=document.createElement('img'); img.src=it.vod_pic; img.alt=it.vod_name||''; img.loading='lazy'; img.onerror=function(){ img.parentNode.replaceChild(picFallback(),img); }; d.appendChild(img); }
+  else d.appendChild(picFallback());
   var mt=el('div','meta'); mt.appendChild(el('div','t',it.vod_name||'')); 
   var parts=[]; if(it.vod_year) parts.push(it.vod_year); if(it.type_name) parts.push(it.type_name); if(it.vod_remarks) parts.push(it.vod_remarks);
   mt.appendChild(el('div','s',parts.join(' · '))); d.appendChild(mt);
@@ -3656,7 +3688,8 @@ function load(reset){
     list.forEach(function(it){ grid.appendChild(card(it)); });
     if(!list.length || (d.pagecount && page>=d.pagecount)) ended=true;
     emptyBox.style.display=(reset&&!list.length)?'block':'none';
-    statusEl.textContent='共 '+(d.total||0)+' 条 · 数据来自已配置的采集接口';
+    var scope=(wd||t||y)?'筛选后共 ':'能播共 ';
+    statusEl.textContent=scope+(d.total||0)+' 条（同名多源已合并显示；库里全部条目数在后台）· 本页 '+list.length+' 条';
     moreBtn.disabled=ended; moreBtn.textContent=ended?'已经到底了':'加载更多';
     page+=1;
   }).catch(function(e){ busy=false; if(e.message!=='login'){ failBox.style.display='block'; statusEl.textContent='加载失败'; } });
@@ -3774,8 +3807,8 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <p class="err" id="globalErr"></p>
 <div id="toast" role="status"></div>
 <div class="stats">
-<div class="stat"><div class="k">目录条目</div><div class="v" id="stItems">—</div><div class="s">已入库去重</div></div>
-<div class="stat"><div class="k">采集源</div><div class="v" id="stSources">—</div><div class="s" id="stEnabled">—</div></div>
+<div class="stat"><div class="k">目录条目（全部）</div><div class="v" id="stItems">—</div><div class="s">含同名多源；首页只出能播的并合并同名</div></div>
+<div class="stat"><div class="k">播放源（MacCMS）</div><div class="v" id="stSources">—</div><div class="s" id="stEnabled">—</div></div>
 <div class="stat"><div class="k">分类数量</div><div class="v" id="stTypes">—</div><div class="s">由条目自动归类</div></div>
 <div class="stat"><div class="k">登录会话</div><div class="v" style="font-size:16px;padding-top:6px">已登录</div><div class="s">HttpOnly Cookie · 7 天过期</div></div>
 </div>
@@ -3804,28 +3837,30 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 
 <div class="card big">
 <h2>订阅链接</h2>
-<p>三条链接别填错地方：<b>订阅地址</b>只填播放器的「批量导入/导入链接」；手动添加单个点播源填<b>点播源地址</b>；直播订阅填<b>直播地址</b>。把订阅地址当单个源添加，打开只会看到一堆 JSON 原文。</p>
+<p>五条链接别填错地方：<b>订阅地址</b>只填播放器的「批量导入/导入链接」；手动添加单个点播源填<b>点播源地址</b>；直播订阅填<b>直播地址</b>。把订阅地址当单个源添加，打开只会看到一堆 JSON 原文。</p>
 <div id="subState">读取中…</div>
 <div style="height:8px"></div>
-<label style="font-weight:700">订阅地址（批量导入用，带点播+直播）</label>
+<div class="row" style="margin-bottom:2px"><label style="font-weight:700;flex:1">订阅地址（批量导入用，带点播+直播）</label><button class="btn" type="button" data-copy="subUrl">复制这条</button></div>
 <input id="subUrl" readonly placeholder="订阅链接读取中…" style="width:100%;font-size:15px;padding:12px" onclick="this.select()">
 <div style="height:8px"></div>
-<label style="font-weight:700">点播源地址（手动添加单个源用）</label>
+<div class="row" style="margin-bottom:2px"><label style="font-weight:700;flex:1">点播源地址（手动添加单个源用）</label><button class="btn" type="button" data-copy="vodUrl">复制这条</button></div>
 <input id="vodUrl" readonly placeholder="点播源链接读取中…" style="width:100%;font-size:15px;padding:12px" onclick="this.select()">
 <div style="height:8px"></div>
-<label style="font-weight:700">直播地址（直播订阅用，txt 格式）</label>
+<div class="row" style="margin-bottom:2px"><label style="font-weight:700;flex:1">直播地址（直播订阅用，txt 格式）</label><button class="btn" type="button" data-copy="liveUrl">复制这条</button></div>
 <input id="liveUrl" readonly placeholder="直播链接读取中…" style="width:100%;font-size:15px;padding:12px" onclick="this.select()">
 <div style="height:8px"></div>
-<label style="font-weight:700">点播源地址 XML 版（老壳 type 0 用，上面 JSON 版能用就别用这个）</label>
+<div class="row" style="margin-bottom:2px"><label style="font-weight:700;flex:1">点播源地址 XML 版（老壳 type 0 用，上面 JSON 版能用就别用这个）</label><button class="btn" type="button" data-copy="vodXmlUrl">复制这条</button></div>
 <input id="vodXmlUrl" readonly placeholder="XML 链接读取中…" style="width:100%;font-size:15px;padding:12px" onclick="this.select()">
 <div style="height:8px"></div>
-<label style="font-weight:700">直播地址 m3u 版（只认 m3u 的播放器用）</label>
+<div class="row" style="margin-bottom:2px"><label style="font-weight:700;flex:1">直播地址 m3u 版（只认 m3u 的播放器用）</label><button class="btn" type="button" data-copy="liveM3uUrl">复制这条</button></div>
 <input id="liveM3uUrl" readonly placeholder="m3u 链接读取中…" style="width:100%;font-size:15px;padding:12px" onclick="this.select()">
 <p>适配：OK影视/影视仓等 TVBox 壳、猫影视填订阅地址；老播放器手动加源填点播源地址；只认 XML 的老壳填 XML 版；直播 txt/m3u 二选一。</p>
 <p class="ok" id="subMsg" style="font-size:16px;font-weight:700;margin-top:8px"></p>
 <div style="height:8px"></div>
 <button class="btn pri big" id="subCopy" type="button" disabled>复制导入地址</button>
-<div class="row"><button class="linkbtn" id="subRotate" type="button">重新生成链接（旧链接会失效）</button></div>
+<div style="margin-top:26px;border-top:1px dashed #d3daf2;padding-top:14px">
+<p style="color:#b02a3f;font-weight:700">危险操作：重新生成后旧链接立即失效，播放器要改填新地址。没泄露别点。</p>
+<button class="btn del" id="subRotate" type="button">重新生成链接（旧链接会失效）</button></div>
 <h3 style="margin:18px 0 4px;font-size:17px">网盘解析</h3>
 <p>阿里/夸克网盘线点开能播，要先扫码绑定自己的账号。凭证只存在你自己的解析站里。</p>
 <a class="btn big" id="panAdmin" href="#" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none">网盘解析（扫码绑定阿里/夸克）</a>
@@ -3842,25 +3877,31 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 
 <div class="card">
 <h2>网页采集源管理</h2>
-<p>搜索模板用 <b>{keyword}</b> 代表关键词。加网站时没认出的，在这里补填。</p>
-<div class="row"><select id="webKey"><option value="generic">通用网页</option><option value="iqiyi">爱奇艺页面</option><option value="tencent">腾讯视频页面</option><option value="youku">优酷页面</option></select><input id="webSearchTemplate" placeholder="搜索 URL 模板（可留空）如 https://example.com/search?key={keyword}" style="flex:1;min-width:260px"></div>
-<div class="row"><button class="btn" id="reloadWeb" type="button">刷新网页库</button></div>
+<p>选一个已加的站，改它的搜索模板（<b>{keyword}</b> 代表关键词），点保存才生效。加网站时没认出的，在这里补填。</p>
+<div class="row"><select id="tplSource" style="flex:1;min-width:150px"><option value="">先选站</option></select><select id="webKey" style="display:none"><option value="generic">通用网页</option><option value="iqiyi">爱奇艺页面</option><option value="tencent">腾讯视频页面</option><option value="youku">优酷页面</option></select></div>
+<div class="row"><input id="webSearchTemplate" placeholder="搜索 URL 模板（可留空）如 https://example.com/search?key={keyword}" style="flex:1;min-width:260px"></div>
+<div class="row"><button class="btn pri" id="saveTpl" type="button">保存搜索模板</button><button class="btn" id="reloadWeb" type="button">刷新网页库</button></div>
+<p class="ok" id="tplMsg"></p>
 <h2 style="margin-top:18px">批量导入影视详情页网址</h2>
 <p>每行一个详情页 URL，最多 100 条；网址需属于上面「输剧名采集」里选定的网站。</p>
 <textarea id="webUrls" rows="5" placeholder="https://www.example.com/movie/123.html
 https://www.example.com/movie/456.html"></textarea>
 <div class="row"><button class="btn pri" id="startWebImport" type="button">开始批量采集</button></div>
-<h2 style="margin-top:18px">最近网页采集任务 / 日志</h2><pre id="webTasks">—</pre>
-<h2 style="margin-top:18px">已采集网页资料</h2><div id="webItems"></div>
+<h2 style="margin-top:18px">网页采集任务 / 日志</h2>
+<div class="row"><input id="taskQ" placeholder="搜站名 / 剧名 / 原因" style="flex:1;min-width:160px"><button class="btn" id="taskSearch" type="button">搜索</button></div>
+<pre id="webTasks">—</pre>
+<div class="row"><button class="btn" id="taskPrev" type="button">上一页</button><span id="taskPageInfo"></span><button class="btn" id="taskNext" type="button">下一页</button></div>
+<h2 style="margin-top:18px">已采集网页资料</h2>
+<div class="row"><input id="itemQ" placeholder="搜剧名" style="flex:1;min-width:160px"><button class="btn" id="itemSearch" type="button">搜索</button></div>
+<div id="webItems"></div>
+<div class="row"><button class="btn" id="itemPrev" type="button">上一页</button><span id="itemPageInfo"></span><button class="btn" id="itemNext" type="button">下一页</button></div>
 </div>
 
 <div class="card">
-<h2>修改管理口令</h2>
-<p>改成你好记的口令，下次登录（前台和后台同一个）就用新口令；改完当前会话不踢，旧口令立即失效。至少 6 位，只存哈希不存明文。</p>
-<div class="row"><input id="newPw" type="password" placeholder="新口令（至少6位）" autocomplete="new-password" style="flex:1;min-width:160px">
-<input id="confirmPw" type="password" placeholder="再输一遍新口令" autocomplete="new-password" style="flex:1;min-width:160px">
-<button class="btn pri" id="savePw" type="button">保存新口令</button></div>
-<p class="ok" id="pwMsg"></p>
+<h2>来源与同步</h2>
+<div class="row"><button class="btn pri" id="syncAll" type="button">同步全部启用源（等完成）</button><button class="btn" id="reload" type="button">刷新</button></div>
+<div id="sources"></div>
+<p class="ok" id="syncMsg"></p>
 </div>
 
 <div class="card">
@@ -3875,34 +3916,35 @@ https://www.example.com/movie/456.html"></textarea>
 <option value="unsupported">非标准接口（未支持）</option>
 <option value="live">直播（预留，v1 不点播同步）</option>
 </select>
-<label style="font-size:14px"><input id="enabled" type="checkbox" checked style="min-height:0"> 启用</label>
-<button class="btn pri" id="saveSrc" type="button">保存来源</button><button class="btn" id="cancelEdit" type="button" style="display:none">取消编辑</button></div>
+<label style="font-size:14px"><input id="enabled" type="checkbox" checked style="min-height:0"> 启用</label></div>
 <label class="chk"><input id="rightsConfirm" type="checkbox"><span>我确认对这个接口有权使用（只采有权使用的接口元数据，不绕过登录/付费/DRM）。勾选会留痕确认时间；没勾选保存不了。</span></label>
+<div class="row"><button class="btn pri" id="saveSrc" type="button">保存来源</button><button class="btn" id="cancelEdit" type="button" style="display:none">取消编辑</button></div>
 </div>
 
 <div class="card">
 <h2>CSV 批量导入（点播源收藏表）</h2>
 <p>表头应为：序号,资源名称,类型,地址,状态。地址尾部的重复括号网址会自动截掉；没有可用地址的行会跳过并回显，不会编造补全；按清洗后地址去重。导入即视为确认对这些接口有权使用并留痕。整份收藏只在后台导入，不要进公开仓库。</p>
 <textarea id="csvText" rows="6" placeholder="在这里粘贴 CSV 全文，或用下方按钮选择 .csv 文件"></textarea>
-<div class="row"><input id="csvFile" type="file" accept=".csv,text/csv"><button class="btn pri" id="importCsv" type="button">导入 CSV</button></div>
+<div class="row"><label class="btn" style="display:inline-flex;align-items:center;cursor:pointer">选择 CSV 文件<input id="csvFile" type="file" accept=".csv,text/csv" style="display:none"></label><span id="csvFileName"></span><button class="btn pri" id="importCsv" type="button">导入 CSV</button></div>
 <pre id="csvResult">导入结果会显示在这里</pre>
 </div>
 
 <div class="card">
-<h2>来源与同步</h2>
-<div class="row"><button class="btn pri" id="syncAll" type="button">同步全部启用源（等完成）</button><button class="btn" id="reload" type="button">刷新</button></div>
-<div id="sources"></div>
-<p class="ok" id="syncMsg"></p>
+<h2>同步日志</h2>
+<pre id="logs">—</pre>
+<div class="row"><button class="btn" id="logPrev" type="button">上一页</button><span id="logPageInfo"></span><button class="btn" id="logNext" type="button">下一页</button></div>
+<h2 style="margin-top:18px">设置说明</h2>
+<p>定时采集：每 6 小时一轮（北京时间 2/8/14/20 点），每源先拉最新页+历年各一页+老库一页；播放检测在 23 点/5 点空档跑。初始口令存于 Worker secret ADMIN_TOKEN，后台改过的口令只存哈希，页面不回显明文。权利方投诉下架联系：${complaintLine()}（部署时填真实邮箱，违规源在上面停用即可下架。）</p>
+</div>
+<div class="card">
+<h2>修改管理口令</h2>
+<p>改成你好记的口令，下次登录（前台和后台同一个）就用新口令；改完当前会话不踢，旧口令立即失效。至少 6 位，只存哈希不存明文。</p>
+<div class="row"><input id="newPw" type="password" placeholder="新口令（至少6位）" autocomplete="new-password" style="flex:1;min-width:160px">
+<input id="confirmPw" type="password" placeholder="再输一遍新口令" autocomplete="new-password" style="flex:1;min-width:160px">
+<button class="btn pri" id="savePw" type="button">保存新口令</button></div>
+<p class="ok" id="pwMsg"></p>
 </div>
 
-<div class="card">
-<h2>最近同步日志</h2>
-<pre id="logs">—</pre>
-<h2 style="margin-top:18px">直播订阅（预留）</h2>
-<p>V1 先留空位：等提供以前的直播订阅样例（m3u/txt），再对齐播放器壳的直播导入格式。不内置来路不明的节目流，不做代理转发。</p>
-<h2 style="margin-top:18px">设置说明</h2>
-<p>定时同步：Cron 每 30 分钟跑一轮分片（每轮 10 个源轮转，源多时约几轮覆盖完，不齐射）。初始口令存于 Worker secret ADMIN_TOKEN，后台改过的口令只存哈希，页面不回显明文。权利方投诉下架联系：${complaintLine()}（部署时填真实邮箱，违规源在上面停用即可下架。）</p>
-</div>
 </details>
 <p class="foot">仅个人使用 · 页面不公开收录（noindex/no-follow）<br>本站只存目录元数据，不存、不转发视频文件。</p>
 </div>
@@ -3917,6 +3959,20 @@ function showToast(m, ok){
 }
 function showErr(m){ document.getElementById('globalErr').textContent=m||''; showToast(m||'', false); }
 function showOk(m){ document.getElementById('globalErr').textContent=''; showToast(m||'', true); }
+function fmtBJ(v){ if(!v) return '—'; var t=String(v).trim(); var d;
+  if(/Z$|[+-]\d\d:?\d\d$/.test(t)) d=new Date(t);
+  else d=new Date(t.replace(' ','T')+'Z'); // 库里存的是 UTC，显示转北京时间
+  if(isNaN(d.getTime())) return t;
+  var bj=new Date(d.getTime()+8*3600000);
+  function z(n){ return (n<10?'0':'')+n; }
+  return (bj.getUTCMonth()+1)+'月'+bj.getUTCDate()+'日 '+z(bj.getUTCHours())+':'+z(bj.getUTCMinutes())+'（北京时间）'; }
+function zhErr(m){ m=String(m||'');
+  if(/aborted|aborterror/i.test(m)) return '请求超时被中断（下轮自动重试）';
+  if(/timeout|timed out/i.test(m)) return '请求超时（下轮自动重试）';
+  if(/fetch failed|network/i.test(m)) return '网络连接失败（下轮自动重试）';
+  if(/search failed/i.test(m)) return m.replace(/search failed/i,'搜索采集失败');
+  return m; }
+function statusZh(st){ return {success:'成功',failed:'失败',queued:'排队中',running:'采集中',error:'出错',ok:'成功'}[st]||st||'—'; }
 function api(path, opts){
   opts=opts||{}; opts.headers=opts.headers||{};
   if(window.AbortController&&!opts.signal){ var ctrl=new AbortController(); opts.signal=ctrl.signal; setTimeout(function(){ ctrl.abort(); },20000); }
@@ -3955,7 +4011,7 @@ function loadSub(){
     var box=document.getElementById('subState');
     if(d.configured){
       box.innerHTML=''; var p=document.createElement('span'); p.className='pill'; p.textContent='令牌有效中'; box.appendChild(p);
-      box.appendChild(document.createTextNode(' 上次生成：'+(d.created_at||'—')+' · 完整链接在下面，点一下全选可手动复制'));
+      box.appendChild(document.createTextNode(' 上次生成：'+fmtBJ(d.created_at)+' · 完整链接在下面，点一下全选可手动复制'));
       setSubUrl(d.import_url||'',d.vod_url||'',d.live_url||'',d.vod_xml_url||'',d.live_m3u_url||'');
       if(!d.import_url) document.getElementById('subMsg').textContent='旧令牌明文未保存，显示不出来；重新生成后会一直显示。';
     } else {
@@ -3967,6 +4023,7 @@ function loadSub(){
 }
 document.getElementById('subRotate').addEventListener('click',function(){
   if(!confirm('确定重新生成订阅令牌？旧令牌立即失效，播放器要改填新地址。')) return;
+  if(!confirm('再确认一次：真的重新生成？旧链接马上不能用。')) return;
   api('/api/admin/subscription/rotate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:true})}).then(function(d){
     setSubUrl(d.import_url,d.vod_url,d.live_url,d.vod_xml_url,d.live_m3u_url);
     document.getElementById('subMsg').textContent='新订阅链接已生成，在上面框里，可复制。';
@@ -3988,6 +4045,13 @@ document.getElementById('subCopy').addEventListener('click',function(){
     }).catch(manual);
   } else manual();
 });
+document.querySelectorAll('[data-copy]').forEach(function(b){ b.addEventListener('click',function(){
+  var inp=document.getElementById(b.getAttribute('data-copy')); if(!inp||!inp.value){ showErr('这条链接还没生成'); return; }
+  function manual(){ inp.focus(); inp.select(); var ok=false; try{ ok=document.execCommand('copy'); }catch(e){}
+    if(ok) showOk('已复制这条链接'); else showErr('自动复制失败，链接已全选，手动复制'); }
+  if(navigator.clipboard&&navigator.clipboard.writeText) navigator.clipboard.writeText(inp.value).then(function(){ showOk('已复制这条链接'); }).catch(manual);
+  else manual();
+}); });
 function loadLive(){
   api('/api/admin/live').then(function(d){
     document.getElementById('liveName').value=d.name||'';
@@ -4027,9 +4091,9 @@ function sourceCard(s){
   d.appendChild(head);
   var url=document.createElement('div'); url.className='url'; url.textContent=s.api_url; d.appendChild(url);
   var meta=document.createElement('div'); meta.className='meta';
-  meta.textContent='上次同步 '+(s.last_sync_at||'—')+' · 状态 '+(s.last_status||'—')+' · 下次拉取第 '+(s.next_page||1)+' 页'+(s.rights_confirmed_at?' · 权利确认 '+s.rights_confirmed_at:' · 未留痕确认');
+  meta.textContent='上次同步 '+fmtBJ(s.last_sync_at)+' · 状态 '+statusZh(s.last_status)+' · 下次拉取第 '+(s.next_page||1)+' 页'+(s.rights_confirmed_at?' · 权利确认 '+fmtBJ(s.rights_confirmed_at):' · 未留痕确认');
   d.appendChild(meta);
-  if(s.last_error){ var er=document.createElement('div'); er.className='srcerr'; er.textContent=s.last_error; d.appendChild(er); }
+  if(s.last_error){ var er=document.createElement('div'); er.className='srcerr'; er.textContent=zhErr(s.last_error); d.appendChild(er); }
   var row=document.createElement('div'); row.className='row';
   function mk(label, cls, fn){ var b=document.createElement('button'); b.type='button'; b.className='btn '+cls; b.textContent=label; b.onclick=fn; return b; }
   row.appendChild(mk('同步','pri',function(){ document.getElementById('syncMsg').textContent='同步「'+s.name+'」中…'; api('/api/admin/sources/'+s.id+'/sync?wait=1&pages=2',{method:'POST'}).then(function(){ document.getElementById('syncMsg').textContent='同步完成'; loadAll(); }).catch(function(e){ showErr(e.message); }); }));
@@ -4057,7 +4121,7 @@ function loadAll(){
   api('/api/admin/stats').then(function(d){
     document.getElementById('stItems').textContent=d.items;
     document.getElementById('stSources').textContent=d.sources;
-    document.getElementById('stEnabled').textContent='启用 '+d.enabled_sources+' 个';
+    document.getElementById('stEnabled').textContent='启用 '+d.enabled_sources+' 个 · 网页站 '+(d.web_sources||0)+' 个（启用 '+(d.enabled_web_sources||0)+'）';
     document.getElementById('stTypes').textContent=d.types;
   }).catch(function(){});
   api('/api/admin/sources').then(function(d){
@@ -4065,12 +4129,22 @@ function loadAll(){
     (d.sources||[]).forEach(function(s){ box.appendChild(sourceCard(s)); });
     if(!(d.sources||[]).length) box.textContent='暂无来源，请先新增或导入 CSV。';
   }).catch(function(){});
-  api('/api/admin/sync-logs?limit=15').then(function(d){
-    var lines=(d.logs||[]).map(function(l){ return '#'+l.id+' 来源'+l.source_id+' '+l.status+' 拉取'+l.fetched+' 入库'+l.upserted+' 页数'+l.pages+' '+(l.finished_at||'')+(l.error?' | '+l.error:''); });
-    document.getElementById('logs').textContent=lines.length?lines.join(String.fromCharCode(10)):'暂无日志';
-  }).catch(function(){});
+  loadSyncLogs();
   loadSub(); loadLive();
 }
+var logPage=1, logHasMore=false;
+function loadSyncLogs(){
+  api('/api/admin/sync-logs?limit=15&page='+logPage).then(function(d){
+    logHasMore=!!d.has_more;
+    var lines=(d.logs||[]).map(function(l){ return fmtBJ(l.finished_at||l.started_at)+' · '+(l.source_name||('来源'+l.source_id))+' · '+statusZh(l.status)+' · 拉取'+l.fetched+' 入库'+l.upserted+' 页数'+l.pages+(l.error?' · 原因：'+zhErr(l.error):''); });
+    document.getElementById('logs').textContent=lines.length?lines.join(String.fromCharCode(10)):'暂无日志';
+    document.getElementById('logPageInfo').textContent='第 '+logPage+' 页';
+    document.getElementById('logPrev').disabled=logPage<=1;
+    document.getElementById('logNext').disabled=!logHasMore;
+  }).catch(function(){});
+}
+document.getElementById('logPrev').addEventListener('click',function(){ if(logPage>1){ logPage--; loadSyncLogs(); } });
+document.getElementById('logNext').addEventListener('click',function(){ if(logHasMore){ logPage++; loadSyncLogs(); } });
 document.getElementById('reload').addEventListener('click',loadAll);
 document.getElementById('syncAll').addEventListener('click',function(){
   document.getElementById('syncMsg').textContent='同步全部启用源中，请稍等…';
@@ -4088,9 +4162,9 @@ document.getElementById('saveSrc').addEventListener('click',function(){
   p.then(function(){ document.getElementById('cancelEdit').click(); loadAll(); }).catch(function(e){ showErr(e.message); });
 });
 document.getElementById('csvFile').addEventListener('change',function(ev){
-  var f=ev.target.files&&ev.target.files[0]; if(!f) return;
+  var f=ev.target.files&&ev.target.files[0]; if(!f) return; document.getElementById('csvFileName').textContent=f.name;
   var rd=new FileReader();
-  rd.onload=function(){ document.getElementById('csvText').value=String(rd.result||''); };
+  rd.onload=function(){ document.getElementById('csvText').value=String(rd.result||''); refreshFormStates(); };
   rd.readAsText(f,'UTF-8');
 });
 document.getElementById('importCsv').addEventListener('click',function(){
@@ -4106,6 +4180,10 @@ function loadWebSources(){
   webApi('/api/admin/web-sources').then(function(d){
     var list=d.sources||[];
     var sel=document.getElementById('webSourceSelect'); var prevSel=sel.value; sel.textContent='';
+    var tplSel=document.getElementById('tplSource'); var prevTpl=tplSel.value; tplSel.textContent=''; window._webSrcTpl={};
+    list.forEach(function(src){ var o2=document.createElement('option'); o2.value=src.id; o2.textContent=src.name; tplSel.appendChild(o2); window._webSrcTpl[src.id]=src.search_url_template||''; });
+    if(prevTpl&&window._webSrcTpl[prevTpl]!==undefined) tplSel.value=prevTpl;
+    document.getElementById('webSearchTemplate').value=tplSel.value?(window._webSrcTpl[tplSel.value]||''):'';
     var box=document.getElementById('mySites'); box.textContent='';
     document.getElementById('mySitesTitle').textContent='已加的站（共 '+list.length+' 个）';
     list.forEach(function(src){ var o=document.createElement('option'); o.value=src.id; o.textContent=src.name; sel.appendChild(o);
@@ -4125,11 +4203,21 @@ function loadWebSources(){
     if(!list.length){ box.innerHTML='<p>还没加站，在上面填名字和网址添加。</p>'; sel.innerHTML='<option value="">先添加网站</option>'; }
     else { var pick=null; for(var i=0;i<sel.options.length;i++){ if(sel.options[i].value===prevSel) pick=prevSel; }
       if(!pick){ for(var j=0;j<sel.options.length;j++){ if(/TMDB/i.test(sel.options[j].textContent)) { pick=sel.options[j].value; break; } } }
-      if(pick) sel.value=pick; }
+      if(pick) sel.value=pick; } refreshFormStates();
   }).catch(function(e){ document.getElementById('mySites').innerHTML='<p>站点列表读取失败：'+e.message+'</p>'; showErr(e.message); });
 }
+var itemPage=1, itemHasMore=false;
 function loadWebItems(){
-  webApi('/api/admin/web-items?limit=30').then(function(d){ var box=document.getElementById('webItems'); box.textContent=''; (d.items||[]).forEach(function(it){ var row=document.createElement('div'); row.className='src'; var t=document.createElement('div'); t.className='nm'; t.textContent=it.title||'未命名页面'; row.appendChild(t); var p=document.createElement('div'); p.className='url'; p.textContent=(it.year||'')+' · '+(it.source_name||'')+' · '+it.canonical_url; row.appendChild(p); if(it.description){var desc=document.createElement('div');desc.className='meta';desc.textContent=it.description.slice(0,220);row.appendChild(desc);} box.appendChild(row); }); if(!(d.items||[]).length) box.textContent='暂无采集资料'; }).catch(function(e){showErr(e.message);});
+  var q=document.getElementById('itemQ').value.trim();
+  webApi('/api/admin/web-items?limit=20&page='+itemPage+(q?'&q='+encodeURIComponent(q):'')).then(function(d){
+    itemHasMore=!!d.has_more;
+    var box=document.getElementById('webItems'); box.textContent='';
+    (d.items||[]).forEach(function(it){ var row=document.createElement('div'); row.className='src'; var t=document.createElement('div'); t.className='nm'; t.textContent=it.title||'未命名页面'; row.appendChild(t); var p=document.createElement('div'); p.className='url'; p.textContent=(it.year||'')+' · '+(it.source_name||'')+' · '+fmtBJ(it.updated_at)+' · '+it.canonical_url; row.appendChild(p); if(it.description){var desc=document.createElement('div');desc.className='meta';desc.textContent=it.description.slice(0,220);row.appendChild(desc);} box.appendChild(row); });
+    if(!(d.items||[]).length) box.textContent=q?'没搜到，换个词试试':'暂无采集资料';
+    document.getElementById('itemPageInfo').textContent='第 '+itemPage+' 页';
+    document.getElementById('itemPrev').disabled=itemPage<=1;
+    document.getElementById('itemNext').disabled=!itemHasMore;
+  }).catch(function(e){showErr(e.message);});
 }
 document.getElementById('addWebSource').addEventListener('click',function(){
   var btn=this, msgEl=document.getElementById('addWebMsg');
@@ -4146,7 +4234,7 @@ document.getElementById('addWebSource').addEventListener('click',function(){
   }
   document.getElementById('webRights').parentNode.style.outline='';
   var nameVal=document.getElementById('webName').value.trim()||host;
-  var keyVal=document.getElementById('webKey').value, tplVal=document.getElementById('webSearchTemplate').value.trim(), inferred=true;
+  var keyVal=document.getElementById('webKey').value, tplVal='', inferred=true; // 搜索模板改在高级设置里按站保存，加站自动认
   if(!tplVal){
     if((host==='themoviedb.org'||host.slice(-15)==='.themoviedb.org')){ keyVal='generic'; tplVal='https://www.themoviedb.org/search?query={keyword}&language=zh-CN'; }
     else if((host==='iqiyi.com'||host.slice(-10)==='.iqiyi.com')){ keyVal='iqiyi'; tplVal='https://so.iqiyi.com/so/q_{keyword}'; }
@@ -4161,16 +4249,59 @@ document.getElementById('addWebSource').addEventListener('click',function(){
     var msg='已添加：'+nm+'。'+(d.note?d.note+'。':'在下面「已加的站」里能看到。');
     msgEl.style.color='#137a4a'; msgEl.textContent=msg; showOk(msg);
     document.getElementById('webName').value=''; document.getElementById('webBase').value='';
-    document.getElementById('webSearchTemplate').value=''; document.getElementById('webRights').checked=false;
+    document.getElementById('webRights').checked=false;
     loadWebSources(); })
   .catch(function(e){ fail('添加失败：'+e.message); })
   .then(function(){ btn.disabled=false; btn.textContent='添加网站'; });
 });
 document.getElementById('startWebImport').addEventListener('click',function(){ var urls=document.getElementById('webUrls').value.split(String.fromCharCode(10)).map(function(x){return x.trim();}).filter(Boolean); var sid=Number(document.getElementById('webSourceSelect').value); if(!sid||!urls.length){showErr('先选择网页采集源，并粘贴详情页网址');return;} webApi('/api/admin/web-import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,urls:urls})}).then(function(d){document.getElementById('webResult').textContent='任务已创建：#'+d.task_id+'。采集完成后点击刷新网页库。';showOk('批量采集任务已创建：#'+d.task_id);}).catch(function(e){showErr(e.message);}); });
 document.getElementById('startWebSearch').addEventListener('click',function(){ var sid=Number(document.getElementById('webSourceSelect').value), keyword=document.getElementById('webKeyword').value.trim(); if(!sid||!keyword){showErr('先选择来源并输入关键词');return;} webApi('/api/admin/web-search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source_id:sid,keyword:keyword})}).then(function(d){document.getElementById('webResult').textContent='搜索采集任务已创建：#'+d.task_id+'。完成后刷新网页库。';showOk('搜索采集任务已创建：#'+d.task_id);}).catch(function(e){showErr(e.message);}); });
-function loadWebTasks(){ Promise.all([webApi('/api/admin/web-tasks?limit=10'),webApi('/api/admin/web-logs?limit=10')]).then(function(a){ var lines=(a[0].tasks||[]).map(function(t){return '任务#'+t.id+' '+t.task_type+' '+t.status+(t.error?' · '+t.error:'');}); var logs=(a[1].logs||[]).map(function(l){return l.status+' '+(l.title||l.url||'')+(l.message?' · '+l.message:'');}); document.getElementById('webTasks').textContent=(lines.concat(logs).join(String.fromCharCode(10))||'暂无任务'); }).catch(function(e){showErr(e.message);}); }
+var taskPage=1, taskHasMore=false;
+function loadWebTasks(){
+  var q=document.getElementById('taskQ').value.trim(); var qs=q?'&q='+encodeURIComponent(q):'';
+  Promise.all([webApi('/api/admin/web-tasks?limit=15&page='+taskPage+qs),webApi('/api/admin/web-logs?limit=15&page='+taskPage+qs)]).then(function(a){
+    taskHasMore=!!(a[0].has_more||a[1].has_more);
+    var lines=(a[0].tasks||[]).map(function(t){ var kw=''; try{ var pl=JSON.parse(t.payload||'{}'); kw=pl.keyword||(pl.urls&&pl.urls[0])||''; }catch(e){}
+      return fmtBJ(t.finished_at||t.created_at)+' · '+(t.source_name||'未知站')+' · '+(kw?'《'+kw+'》':'')+' · '+(t.task_type==='search'?'搜索采集':'批量导入')+' · '+statusZh(t.status)+(t.error?' · 原因：'+zhErr(t.error):''); });
+    var logs=(a[1].logs||[]).map(function(l){ return fmtBJ(l.created_at)+' · '+(l.source_name||'未知站')+' · '+(l.title?'《'+l.title+'》':'')+' · '+statusZh(l.status)+(l.message?' · '+zhErr(l.message):''); });
+    document.getElementById('webTasks').textContent=(lines.concat(logs).join(String.fromCharCode(10))||(q?'没搜到，换个词试试':'暂无任务'));
+    document.getElementById('taskPageInfo').textContent='第 '+taskPage+' 页';
+    document.getElementById('taskPrev').disabled=taskPage<=1;
+    document.getElementById('taskNext').disabled=!taskHasMore;
+  }).catch(function(e){showErr(e.message);});
+}
+document.getElementById('taskSearch').addEventListener('click',function(){ taskPage=1; loadWebTasks(); });
+document.getElementById('taskQ').addEventListener('keydown',function(e){ if(e.key==='Enter'){ taskPage=1; loadWebTasks(); } });
+document.getElementById('taskPrev').addEventListener('click',function(){ if(taskPage>1){ taskPage--; loadWebTasks(); } });
+document.getElementById('taskNext').addEventListener('click',function(){ if(taskHasMore){ taskPage++; loadWebTasks(); } });
+document.getElementById('itemSearch').addEventListener('click',function(){ itemPage=1; loadWebItems(); });
+document.getElementById('itemQ').addEventListener('keydown',function(e){ if(e.key==='Enter'){ itemPage=1; loadWebItems(); } });
+document.getElementById('itemPrev').addEventListener('click',function(){ if(itemPage>1){ itemPage--; loadWebItems(); } });
+document.getElementById('itemNext').addEventListener('click',function(){ if(itemHasMore){ itemPage++; loadWebItems(); } });
+document.getElementById('tplSource').addEventListener('change',function(){ document.getElementById('webSearchTemplate').value=(window._webSrcTpl||{})[this.value]||''; });
+document.getElementById('saveTpl').addEventListener('click',function(){
+  var sid=document.getElementById('tplSource').value; var tpl=document.getElementById('webSearchTemplate').value.trim();
+  if(!sid){ showErr('先选一个站'); return; }
+  webApi('/api/admin/web-sources/'+sid,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({search_url_template:tpl})})
+  .then(function(){ document.getElementById('tplMsg').textContent='搜索模板已保存'; showOk('搜索模板已保存'); loadWebSources(); })
+  .catch(function(e){ showErr('保存失败：'+e.message); });
+});
 document.getElementById('reloadWeb').addEventListener('click',function(){loadWebSources();loadWebItems();loadWebTasks();});
-loadWebSources(); loadWebItems(); loadWebTasks();
+function refreshFormStates(){
+  function v(id){ var e=document.getElementById(id); return e?e.value.trim():''; }
+  function dis(id,off){ var e=document.getElementById(id); if(e) e.disabled=!!off; }
+  dis('startWebSearch', !(v('webSourceSelect')&&v('webKeyword')));
+  dis('addWebSource', !(v('webBase')&&document.getElementById('webRights').checked));
+  dis('startWebImport', !(v('webSourceSelect')&&v('webUrls')));
+  dis('savePw', !(v('newPw').length>=6&&v('confirmPw').length>=6));
+  dis('importCsv', !v('csvText'));
+  dis('liveSave', !v('liveUpstream'));
+  dis('saveSrc', !(v('name')&&v('api_url')&&document.getElementById('rightsConfirm').checked));
+  dis('saveTpl', !v('tplSource'));
+}
+document.addEventListener('input',refreshFormStates);
+document.addEventListener('change',refreshFormStates);
+loadWebSources(); loadWebItems(); loadWebTasks(); refreshFormStates();
 loadAll();
 </script></body></html>`;
 }
@@ -4266,7 +4397,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v37" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v39" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
