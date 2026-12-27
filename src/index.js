@@ -276,8 +276,14 @@ async function cmsAuth(env, req, url) {
 // 各线最终都跳同一后端（cdn6.cc.cd 等），他家直连不通。改本站代理直播列表+分片，
 // 播放器只连采集站域名；签名校验不查 D1。分片 10 秒一个，1 小时约 720 次 Worker 请求，
 // 免费档 10 万/天够个人看；D1 零增加。直连线保留作备用排在代理线后。
-// 过滤：只留凤凰 + CCTV/央视/CGTN，成人硬排除，每台最多 4 条线，凤凰排最前。
+// 过滤：凤凰 + CCTV/央视/CGTN + 广东地方台（2026-12-27 Lin 加：iptv-org 中国列表 +
+// 范明明/米古两源合并，地方台只要广东这边），成人硬排除，凤凰排最前、中央次之、广东最后。
 const DEFAULT_LIVE_UPSTREAM = "https://cdn.jsdmirror.com/gh/CCSH/IPTV@main/live.txt";
+const EXTRA_LIVE_UPSTREAMS = [
+  "https://iptv-org.github.io/iptv/countries/cn.m3u",
+  "https://live.fanmingming.com/tv/m3u/ipv6.m3u",
+  "https://live.fanmingming.com/tv/m3u/index.m3u",
+];
 const DEFAULT_LIVE_NAME = "采集站直播";
 let liveCfgCache = { at: 0, value: null };
 async function getLiveConfig(env) {
@@ -325,12 +331,24 @@ function parseLiveChannels(text) {
   }
   return out;
 }
+const GD_LIVE_RE = /^(广东卫视|广东珠江|珠江台|南方卫视|深圳卫视|广州|佛山|东莞|中山|汕头|湛江|惠州|江门|肇庆|茂名|梅州|汕尾|河源|阳江|清远|潮州|揭阳|云浮|韶关)/;
+function normalizeLiveName(raw) {
+  let name = String(raw || '').replace(/\s+/g, '').replace(/\([^)]*\)/g, '').replace(/\[[^\]]*\]/g, '');
+  if (/^GuangdongSatelliteTV$/i.test(name)) return '广东卫视';
+  if (/^ShenzhenSatelliteTV$/i.test(name)) return '深圳卫视';
+  if (/^GuangzhouTV$/i.test(name)) return '广州综合';
+  name = name.replace(/(HD|SD|4K|超高清|高清)$/i, (m) => /^CCTV-?(4K|8K)$/i.test(name) ? m : '');
+  const m = name.match(/^CCTV-?(4K|8K|\d+\+?)/i);
+  if (m) return 'CCTV-' + m[1].toUpperCase();
+  if (/^央视/.test(name)) { const n = name.match(/(\d+\+?)/); if (n) return 'CCTV-' + n[1]; }
+  return name;
+}
 function filterLiveChannels(chans) {
   const perName = new Map(); const seen = new Set(); const kept = [];
   for (const c of chans) {
-    const name = c.name.replace(/\s+/g, '');
+    const name = normalizeLiveName(c.name);
     if (!name || ADULT_BLOCK_RE.test(name)) continue;
-    if (!/凤凰/.test(name) && !/^(CCTV|央视|CGTN)/i.test(name)) continue;
+    if (!/凤凰/.test(name) && !/^CCTV-\d/i.test(name) && !/^CCTV-(4K|8K)$/i.test(name) && !/^CGTN/i.test(name) && !GD_LIVE_RE.test(name)) continue;
     const key = name + '|' + c.url;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -342,13 +360,17 @@ function filterLiveChannels(chans) {
     if (name.includes('凤凰')) return [0, 2];
     const m = name.match(/CCTV-?(\d+)/i);
     if (m) return [1, parseInt(m[1], 10)];
-    return [2, 0];
+    if (/^CCTV-(4K|8K)$/i.test(name)) return [1, 90];
+    if (/^CGTN/i.test(name)) return [2, 0];
+    const gd = ['广东卫视','广东珠江','珠江台','南方卫视','深圳卫视','广州'];
+    const gi = gd.findIndex(g => name.startsWith(g));
+    return [3, gi >= 0 ? gi : 10];
   };
   kept.sort((a, b) => { const ra = rank(a.name), rb = rank(b.name); return ra[0] - rb[0] || ra[1] - rb[1] || a.name.localeCompare(b.name) || liveLineRank(a.url) - liveLineRank(b.url); });
   const capped = [];
   for (const c of kept) {
     const n = perName.get(c.name) || 0;
-    if (n >= 4) continue;
+    if (n >= 6) continue;
     perName.set(c.name, n + 1);
     capped.push(c);
   }
@@ -369,6 +391,8 @@ function liveLineRank(u) {
     if (/163189\.xyz$/i.test(x.hostname) || x.hostname === 'cdn6.cc.cd') r -= 20; // 实测后端通
     if (/^\d+\.\d+\.\d+\.\d+$/.test(x.hostname)) r += 30; // 裸 IP 线多地域限制
     if (x.hostname === 'cdn.qd.je') r += 40;
+    if (/PLTV/i.test(x.pathname) || x.hostname.includes(':')) r += 80; // 米古/移动 PLTV、IPv6 线靠后作备用
+    if (/\.mp4$/i.test(x.pathname)) r += 200; // 假直播 mp4
   } catch { r += 200; }
   return r;
 }
@@ -450,18 +474,19 @@ async function handleLiveSeg(env, req, url, ctx) {
   try { const put = caches.default.put(cacheKey, out.clone()); if (ctx && ctx.waitUntil) ctx.waitUntil(put); } catch {}
   return out;
 }
+function liveGroup(name) { return name.includes('凤凰') ? '凤凰' : GD_LIVE_RE.test(name) ? '广东地方' : '中央'; }
 function buildLiveTxt(chans) {
-  const phoenix = chans.filter(c => c.name.includes('凤凰'));
-  const central = chans.filter(c => !c.name.includes('凤凰'));
   let out = '';
-  if (phoenix.length) out += '凤凰,#genre#\n' + phoenix.map(c => c.name + ',' + c.url).join('\n') + '\n';
-  if (central.length) out += '中央,#genre#\n' + central.map(c => c.name + ',' + c.url).join('\n') + '\n';
+  for (const g of ['凤凰', '中央', '广东地方']) {
+    const list = chans.filter(c => liveGroup(c.name) === g);
+    if (list.length) out += g + ',#genre#\n' + list.map(c => c.name + ',' + c.url).join('\n') + '\n';
+  }
   return out;
 }
 function buildLiveM3u(chans) {
   let out = '#EXTM3U\n';
   for (const c of chans) {
-    const group = c.name.includes('凤凰') ? '凤凰' : '中央';
+    const group = liveGroup(c.name);
     out += '#EXTINF:-1 tvg-name="' + c.name + '" group-title="' + group + '",' + c.name + '\n' + c.url + '\n';
   }
   return out;
@@ -469,23 +494,25 @@ function buildLiveM3u(chans) {
 async function handleLive(env, req, url, ctx) {
   const cfg = await getLiveConfig(env);
   const wantM3u = /\.m3u8?$/.test(url.pathname) || url.searchParams.get('format') === 'm3u';
-  const cacheKey = new Request(url.origin + '/live-cache-v4-' + (wantM3u ? 'm3u' : 'txt') + '?u=' + encodeURIComponent(cfg.upstream));
+  const cacheKey = new Request(url.origin + '/live-cache-v5-' + (wantM3u ? 'm3u' : 'txt') + '?u=' + encodeURIComponent(cfg.upstream));
   try { const hit = await caches.default.match(cacheKey); if (hit) return hit; } catch {}
   if (validateUpstreamUrl(cfg.upstream, env)) return json({ error: '直播上游地址不合法' }, 500);
-  let text = '';
-  try {
+  // 主源 + iptv-org + 范明明/米古并行拉，单源失败不拖垮整表
+  const fetchOne = async (u) => {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 15000);
-    const r = await fetch(cfg.upstream, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: ctrl.signal, redirect: 'follow' });
-    clearTimeout(timer);
-    if (!r.ok) throw new Error('upstream HTTP ' + r.status);
-    text = await r.text();
-    if (text.length > MAX_UPSTREAM_BYTES) throw new Error('upstream too large');
-  } catch (e) {
-    return json({ error: '直播列表拉取失败：' + ((e && e.message) || e) }, 502);
-  }
-  const chans = filterLiveChannels(parseLiveChannels(text));
-  if (!chans.length) return json({ error: '直播上游里没找到凤凰/央视频道' }, 502);
+    try {
+      const r = await fetch(u, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: ctrl.signal, redirect: 'follow' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const t = await r.text();
+      if (t.length > MAX_UPSTREAM_BYTES) throw new Error('too large');
+      return t;
+    } finally { clearTimeout(timer); }
+  };
+  const texts = await Promise.all([cfg.upstream, ...EXTRA_LIVE_UPSTREAMS].map(u => fetchOne(u).catch(() => '')));
+  if (!texts.some(t => t)) return json({ error: '直播列表拉取失败：全部上游不可达' }, 502);
+  const chans = filterLiveChannels(texts.flatMap(t => t ? parseLiveChannels(t) : []));
+  if (!chans.length) return json({ error: '直播上游里没找到凤凰/中央/广东频道' }, 502);
   // 每台第一条改本站代理线（他家直连后端不通），其后保留最多 2 条直连备用
   const outChans = [];
   const perName = new Map();
@@ -3279,7 +3306,7 @@ async function handleAdmin(env, req, url, ctx) {
   }
   if (path === "/api/admin/live" && method === "GET") {
     const cfg = await getLiveConfig(env);
-    return json({ upstream: cfg.upstream, name: cfg.name, note: "只输出凤凰+中央频道，成人硬排除；列表缓存6小时。" });
+    return json({ upstream: cfg.upstream, name: cfg.name, note: "只输出凤凰+中央+广东地方频道（iptv-org/范明明米古已合并），成人硬排除；列表缓存6小时。" });
   }
   if (path === "/api/admin/live" && (method === "PUT" || method === "POST")) {
     const b = await readJsonBody(req);
@@ -3865,7 +3892,7 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <p>阿里/夸克网盘线点开能播，要先扫码绑定自己的账号。凭证只存在你自己的解析站里。</p>
 <a class="btn big" id="panAdmin" href="#" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none">网盘解析（扫码绑定阿里/夸克）</a>
 <h3 style="margin:18px 0 4px;font-size:17px">直播源</h3>
-<p>订阅里带直播，只出凤凰和中央频道。下面是上游直播列表地址，可改。</p>
+<p>订阅里带直播，只出凤凰、中央和广东地方频道（另合并 iptv-org 与范明明/米古）。下面是主上游直播列表地址，可改。</p>
 <div class="row"><input id="liveName" placeholder="直播名称" style="flex:1;min-width:120px"></div>
 <div class="row"><input id="liveUpstream" placeholder="直播列表地址（m3u/txt）" style="flex:1;min-width:220px"></div>
 <button class="btn big" id="liveSave" type="button">保存直播源</button>
