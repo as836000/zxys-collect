@@ -1323,6 +1323,7 @@ function firstGram(term) {
   return "";
 }
 async function backfillItemGrams(env, chunkItems) {
+  if (new Date().toISOString().slice(0, 10) === '2026-12-28') return; // 2026-12-28 写额度已用约78%，今天暂停回填保额度，明天自动恢复
   try {
     const rows = await env.DB.prepare("SELECT key, value FROM settings WHERE key IN ('item_grams_ready','item_grams_cursor')").all();
     const kv = {};
@@ -4963,7 +4964,7 @@ export default {
         // 采集+网页维护 6 小时一轮（2026-12-22 Lin 定：D1 日读约25%，加密到约50%），播放检测仍一天一次；其余轮次直接返回不查库。
         const slot = Math.floor((event && event.scheduledTime ? event.scheduledTime : Date.now()) / (30 * 60 * 1000));
         if (slot % 12 === 0) { await syncCronBatch(env); await runWebMaintenance(env); try { await refreshListCounts(env); } catch {} }
-        if (slot % 4 === 0) await backfillItemGrams(env, 250); // 二字组存量回填：每 2 小时 250 条，写额度内慢慢补完自动切换
+        if (slot % 4 === 0) await backfillItemGrams(env, 150); // 二字组存量回填：每 2 小时 250 条，写额度内慢慢补完自动切换
         if (slot % 4 === 2) await runPlayChecks(env, 60); // 每 2 小时查 60 条（与 6 小时采集轮错开），日 720 条
       } catch (e) {
         console.error("zxys-collect scheduled sync failed", e && e.message ? e.message : e);
