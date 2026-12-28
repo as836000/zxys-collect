@@ -1225,13 +1225,12 @@ async function batchMatchWebItems(env, cands) {
 async function queryWebForRows(env, rows) {
   const frags = [...new Set((rows || []).flatMap((r) => titleVariants(r.title)))];
   if (!frags.length) return [];
-  const prefixes = [...new Set((rows || []).flatMap((r) => [coreTitle(r.title), titleParts(r.title).base]).filter((x) => x && x.length >= 2))];
   try {
+    // D1 降读（2026-12-28）：去掉 instr 前缀 OR（每页列表/详情全扫 web_items），只走 title 索引点查
     const res = await env.DB.prepare(
       "SELECT " + WEB_COLS + " FROM web_items WHERE title IN (" + frags.map(() => "?").join(",") + ")" +
-      (prefixes.length ? " OR " + prefixes.map(() => "instr(lower(title), lower(?)) = 1").join(" OR ") : "") +
       " ORDER BY updated_at DESC, id DESC LIMIT 100"
-    ).bind(...frags, ...prefixes).all();
+    ).bind(...frags).all();
     return (res.results || []).filter((w) => w.title && !isAdultWebMeta(w) && !isYoutubeWebItem(w) && categoryOf(w.media_type || "") !== HIDDEN_CATEGORY);
   } catch { return []; }
 }
@@ -1301,7 +1300,95 @@ async function queryChaojuWebCards(env, limit) {
     return out;
   } catch { return []; }
 }
-function buildWhere(sp, excludeIds, playableOnly) {
+// D1 降读（2026-12-28 Lin 批准加索引少扫表，昨日读 140% 干满）：
+// 搜索走二字组倒排索引 item_grams（迁移 0016，标题+副标题），先按首个二字组拿候选再 instr 核对，
+// 不再 instr 全表扫 items。存量回填完成（settings.item_grams_ready=1）前自动退回旧扫表路径。
+let gramsReadyCache = { at: 0, ready: false };
+async function gramsReady(env) {
+  if (Date.now() - gramsReadyCache.at < 600000) return gramsReadyCache.ready;
+  let ready = false;
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='item_grams_ready'").first();
+    ready = !!(row && row.value === "1");
+  } catch {}
+  gramsReadyCache = { at: Date.now(), ready };
+  return ready;
+}
+function firstGram(term) {
+  const t = String(term || "").toLowerCase();
+  for (let i = 0; i + 1 < t.length; i++) {
+    if (t[i] !== " " && t[i + 1] !== " ") return t.slice(i, i + 2);
+  }
+  return "";
+}
+async function backfillItemGrams(env, chunkItems) {
+  try {
+    const rows = await env.DB.prepare("SELECT key, value FROM settings WHERE key IN ('item_grams_ready','item_grams_cursor')").all();
+    const kv = {};
+    for (const r of rows.results || []) kv[r.key] = r.value;
+    if (kv.item_grams_ready === "1") return;
+    const cursor = parseInt(kv.item_grams_cursor || "0", 10) || 0;
+    const ids = await env.DB.prepare("SELECT id FROM items WHERE id > ? ORDER BY id LIMIT ?").bind(cursor, chunkItems).all();
+    const list = ids.results || [];
+    if (!list.length) {
+      await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('item_grams_ready','1',datetime('now')) ON CONFLICT(key) DO UPDATE SET value='1', updated_at=datetime('now')").run();
+      gramsReadyCache = { at: 0, ready: false };
+      return;
+    }
+    const maxId = list[list.length - 1].id;
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO item_grams(gram,item_id) " +
+      "WITH RECURSIVE src(id,t) AS (SELECT id, lower(coalesce(title,'')||' '||coalesce(sub_title,'')) FROM items WHERE id>? AND id<=?), " +
+      "s(id,t,i) AS (SELECT id,t,1 FROM src UNION ALL SELECT id,t,i+1 FROM s WHERE i<length(t)-1) " +
+      "SELECT substr(t,i,2),id FROM s WHERE substr(t,i,1)<>' ' AND substr(t,i+1,1)<>' '"
+    ).bind(cursor, maxId).run();
+    await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('item_grams_cursor',?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')").bind(String(maxId)).run();
+    if (list.length < chunkItems) {
+      await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('item_grams_ready','1',datetime('now')) ON CONFLICT(key) DO UPDATE SET value='1', updated_at=datetime('now')").run();
+      gramsReadyCache = { at: 0, ready: false };
+    }
+  } catch (e) { console.error("zxys-collect grams backfill failed", e && e.message ? e.message : e); }
+}
+// 分类/年份/首页计数预计算存 settings 一行（采集轮刷新），列表与分类不再每次 GROUP BY/COUNT 扫表
+let listCountsCache = { at: 0, map: null };
+async function refreshListCounts(env) {
+  const playable = "play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND NOT " + UNUSABLE_SQL;
+  const res = await env.DB.prepare(
+    "SELECT category, " + YEAR_SQL + " AS y, COUNT(*) AS c FROM items WHERE " + playable + " GROUP BY category, y"
+  ).all();
+  const cat = {}, year = {}, catYear = {};
+  let home = 0;
+  for (const r of res.results || []) {
+    const cname = r.category || "", y = Number(r.y) || 0, c = Number(r.c) || 0;
+    if (cname && cname !== HIDDEN_CATEGORY) { cat[cname] = (cat[cname] || 0) + c; home += c; }
+    if (y > 0 && cname !== HIDDEN_CATEGORY) year[y] = (year[y] || 0) + c;
+    if (cname) catYear[cname + "|" + y] = c;
+  }
+  let chaoItems = 0, chaoCards = 0;
+  try {
+    const chao = await env.DB.prepare(
+      "SELECT COUNT(*) AS c FROM items WHERE " + playable +
+      " AND (category = '潮剧' OR type_name LIKE '%潮剧%' OR title LIKE '%潮剧%' OR type_name LIKE '%潮汕戏%' OR title LIKE '%潮汕戏%')"
+    ).first();
+    chaoItems = chao && chao.c ? chao.c : 0;
+  } catch {}
+  try { chaoCards = (await queryChaojuWebCards(env, 300)).length; } catch {}
+  const map = { at: Date.now(), cat, year, catYear, home, chaoItems, chaoCards };
+  await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('list_counts_v1',?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')")
+    .bind(JSON.stringify(map)).run();
+  listCountsCache = { at: Date.now(), map };
+  return map;
+}
+async function listCounts(env) {
+  if (listCountsCache.map && Date.now() - listCountsCache.at < 600000) return listCountsCache.map;
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='list_counts_v1'").first();
+    const map = row && row.value ? JSON.parse(row.value) : null;
+    if (map && Date.now() - (map.at || 0) < 43200000) { listCountsCache = { at: Date.now(), map }; return map; }
+    return await refreshListCounts(env);
+  } catch { return listCountsCache.map; }
+}
+function buildWhere(sp, excludeIds, playableOnly, useGrams) {
   const conds = [], binds = []; // 成人硬排除在入库侧，输出侧 JS 过滤；SQL 里 10 条 NOT LIKE 会逼全表扫、烧 D1 读额度
   const wd = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
   if (wd) {
@@ -1310,6 +1397,10 @@ function buildWhere(sp, excludeIds, playableOnly) {
     if (ym) {
       conds.push("((" + containsSql("title") + " OR " + containsSql("sub_title") + " OR " + containsSql("actor") + " OR " + containsSql("director") + ") OR (title LIKE '%春节联欢晚会%' AND " + YEAR_SQL + " = ?))");
       binds.push(wd, wd, wd, wd, parseInt(ym[1] + ym[2], 10));
+    } else if (useGrams && terms.every((t) => firstGram(t))) {
+      // 二字组候选 + instr 核对标题/副标题（演员/导演不再进搜索条件，换取不扫全表）
+      conds.push("(" + terms.map(() => "(id IN (SELECT item_id FROM item_grams WHERE gram=?) AND (" + containsSql("title") + " OR " + containsSql("sub_title") + "))").join(" OR ") + ")");
+      for (const t of terms) binds.push(firstGram(t), t, t);
     } else {
       conds.push("(" + terms.map(() => "(" + containsSql("title") + " OR " + containsSql("sub_title") + " OR " + containsSql("actor") + " OR " + containsSql("director") + ")").join(" OR ") + ")");
       for (const t of terms) binds.push(t, t, t, t);
@@ -1359,7 +1450,8 @@ async function queryList(env, sp, opts = {}) {
   requireDb(env);
   const limit = clampInt(sp.get("limit"), 20, 1, CMS_MAX_LIMIT);
   const page = clampInt(sp.get("pg") || sp.get("page"), 1, 1, 100000);
-  const { where, binds } = buildWhere(sp, opts.excludeIds, opts.playableOnly);
+  const wdEarly = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
+  const { where, binds } = buildWhere(sp, opts.excludeIds, opts.playableOnly, wdEarly ? await gramsReady(env) : false);
   const qLimit = opts.limit !== undefined ? opts.limit : limit;
   const qOffset = opts.offset !== undefined ? opts.offset : (page - 1) * limit;
   const wdQ = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
@@ -1372,7 +1464,33 @@ async function queryList(env, sp, opts = {}) {
   const countKey = where + "|" + binds.join(",");
   const cachedCount = countCache.get(countKey);
   try {
-    if (qOffset === 0 && opts.limit === undefined && rows.length < qLimit) { // 多拉去重时不能拿本页行数当总数
+    if (wdQ) {
+      // 搜索不做 COUNT（原来与搜索各扫一遍全表）：total 近似，分页够用
+      total = qOffset + rows.length + (rows.length >= qLimit && qLimit > 0 ? limit : 0);
+    } else if (opts.playableOnly && !opts.excludeIds && !(sp.get("area") || sp.get("lang") || sp.get("source_id") || sp.get("source"))) {
+      const map = await listCounts(env);
+      const tP = (sp.get("t") || sp.get("type") || "").trim();
+      const catP = (sp.get("cat") || sp.get("category") || "").trim();
+      let catName = "", yearN = yearParam(sp) ? parseInt(yearParam(sp), 10) : 0;
+      const classYear = tP ? (yearFromClassId(tP) || (/^(19|20)\d{2}年?$/.test(tP) ? parseInt(tP, 10) : 0)) : 0;
+      if (classYear) yearN = classYear;
+      else if (tP && CATEGORY_ORDER.includes(tP)) catName = tP;
+      else if (tP && categoryById(tP) && /^\d+$/.test(tP)) catName = categoryById(tP);
+      if (catP && CATEGORY_ORDER.includes(catP)) catName = catP;
+      else if (catP && categoryById(catP) && /^\d+$/.test(catP)) catName = categoryById(catP);
+      if (map && catName === "潮剧" && !yearN) total = (map.chaoItems || 0) + (map.chaoCards || 0);
+      else if (map && catName && yearN) total = map.catYear[catName + "|" + yearN] || 0;
+      else if (map && catName) total = map.cat[catName] || 0;
+      else if (map && yearN) total = map.year[yearN] || 0;
+      else if (map && !tP && !catP) total = map.home || 0;
+      else if (cachedCount && Date.now() - cachedCount.at < 21600000) total = cachedCount.total;
+      else {
+        const totalRow = await env.DB.prepare("SELECT COUNT(*) AS c FROM items" + where).bind(...binds).first();
+        total = totalRow && totalRow.c ? totalRow.c : 0;
+        if (countCache.size > 50) countCache.clear();
+        countCache.set(countKey, { at: Date.now(), total });
+      }
+    } else if (qOffset === 0 && opts.limit === undefined && rows.length < qLimit) {
       total = rows.length; // 第一页没装满，不用 COUNT 全表扫
     } else if (cachedCount && Date.now() - cachedCount.at < 21600000) {
       total = cachedCount.total;
@@ -1509,43 +1627,24 @@ let classesCache = { at: 0, cls: null };
 async function queryClasses(env) {
   requireDb(env);
   if (classesCache.cls && Date.now() - classesCache.at < 21600000) return classesCache.cls;
-  const res = await env.DB.prepare(
-    "SELECT category, COUNT(*) AS c FROM items WHERE category <> '' AND play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND NOT " + UNUSABLE_SQL + " GROUP BY category"
-  ).all();
-  const counts = new Map((res.results || []).map((r) => [r.category, r.c]));
+  // D1 降读（2026-12-28）：计数读预计算 settings 一行，不再每次冷 isolate 三条 GROUP BY/COUNT 扫表
+  const map = await listCounts(env);
+  if (!map) return classesCache.cls || [];
+  const counts = new Map(Object.entries(map.cat || {}));
   counts.delete(HIDDEN_CATEGORY);
-  try { // 潮剧存量行 category 还是旧映射（多在电视剧），单独计数并从电视剧里扣掉
-    const chao = await env.DB.prepare(
-      "SELECT COUNT(*) AS c FROM items WHERE play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND NOT " + UNUSABLE_SQL +
-      " AND (category = '潮剧' OR type_name LIKE '%潮剧%' OR title LIKE '%潮剧%' OR type_name LIKE '%潮汕戏%' OR title LIKE '%潮汕戏%')"
-    ).first();
-    const chaoCount = chao && chao.c ? chao.c : 0;
-    if (chaoCount > 0) {
-      const already = counts.get("潮剧") || 0;
-      counts.set("潮剧", chaoCount);
-      if (counts.get("电视剧")) counts.set("电视剧", Math.max(0, counts.get("电视剧") - (chaoCount - already)));
-    }
-  } catch {}
-  try { // 潮剧平台网页卡计数（未匹配的，匹配上的已在 items 计数里，不重复）
-    const classicCond = CHAOJU_CLASSICS.map(() => "title LIKE ?").join(" OR ");
-    const wcCards = await queryChaojuWebCards(env, 300); // 与目录同一套去重/过滤，计数不再虚高
-    if (wcCards.length) counts.set("潮剧", (counts.get("潮剧") || 0) + wcCards.length);
-  } catch {}
-  // 潮剧即使暂时 0 条也出分类（Lin 点名要的类，采集到了自动有数）；其余类无条目不出
+  const chaoCount = map.chaoItems || 0;
+  if (chaoCount > 0) {
+    const already = counts.get("潮剧") || 0;
+    counts.set("潮剧", chaoCount);
+    if (counts.get("电视剧")) counts.set("电视剧", Math.max(0, counts.get("电视剧") - (chaoCount - already)));
+  }
+  if (map.chaoCards) counts.set("潮剧", (counts.get("潮剧") || 0) + map.chaoCards);
   const cls = CATEGORY_ORDER.filter((c) => counts.get(c) > 0 || c === "潮剧")
     .map((c) => ({ type_id: categoryId(c), type_name: c, type_pid: 0, type_count: counts.get(c) || 0, filters: [yearFilter()] }));
-  // 近年年份分类接在大类后面（分类行直接能选，不靠 filters 渲染）；计数查询与分类同条件、
-  // 结果随 classesCache 缓存 6 小时，走 0014 能播年份部分索引，不增 D1 读量级。
-  try {
-    const yres = await env.DB.prepare(
-      "SELECT " + YEAR_SQL + " AS y, COUNT(*) AS c FROM items WHERE play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND COALESCE(category,'') <> '" + HIDDEN_CATEGORY + "' AND NOT " + UNUSABLE_SQL + " GROUP BY y"
-    ).all();
-    const ycounts = new Map((yres.results || []).map((r) => [Number(r.y), r.c]));
-    const maxY = new Date().getUTCFullYear() + 1;
-    for (let y = maxY; y >= maxY - 9; y--) {
-      if (ycounts.get(y) > 0) cls.push({ type_id: YEAR_CLASS_BASE + y, type_name: String(y), type_pid: 0, type_count: ycounts.get(y), filters: [] });
-    }
-  } catch {}
+  const maxY = new Date().getUTCFullYear() + 1;
+  for (let y = maxY; y >= maxY - 9; y--) {
+    if ((map.year || {})[y] > 0) cls.push({ type_id: YEAR_CLASS_BASE + y, type_name: String(y), type_pid: 0, type_count: map.year[y], filters: [] });
+  }
   classesCache = { at: Date.now(), cls };
   return cls;
 }
@@ -4779,7 +4878,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v44" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v45" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
@@ -4799,7 +4898,7 @@ async function handleRequest(req, env, ctx) {
       if (res.status === 200) {
         const ac = (url.searchParams.get("ac") || "").toLowerCase();
         const isDetailReq = ac === "detail" || url.searchParams.get("ids") || url.searchParams.get("id");
-        let ttl = url.searchParams.get("wd") ? 1800 : (isDetailReq ? 600 : 3600); // 2026-12-27 优化：ids 详情原误入列表 6 小时缓存已修；列表 6h→1h、搜索 1h→30min，新片/新线更快露出，D1 靠 isolate 列表/分类/计数缓存兜底（昨日读 23% 在 50% 预算内）
+        let ttl = url.searchParams.get("wd") ? 7200 : (isDetailReq ? 1200 : 10800); // 2026-12-28 D1 降读：昨日读 140% 干满，缓存拉长（搜索 30min→2h、详情 10→20min、列表 1→3h）；新词搜索仍现搜上游、重复搜走缓存
         const body = await res.text();
         let cacheable = false;
         const ctype = res.headers.get("Content-Type") || "application/json; charset=utf-8";
@@ -4831,7 +4930,8 @@ export default {
         // D1 止血（2026-12-19 Lin：没看一集就要打满）：闲时接近零读。
         // 采集+网页维护 6 小时一轮（2026-12-22 Lin 定：D1 日读约25%，加密到约50%），播放检测仍一天一次；其余轮次直接返回不查库。
         const slot = Math.floor((event && event.scheduledTime ? event.scheduledTime : Date.now()) / (30 * 60 * 1000));
-        if (slot % 12 === 0) { await syncCronBatch(env); await runWebMaintenance(env); }
+        if (slot % 12 === 0) { await syncCronBatch(env); await runWebMaintenance(env); try { await refreshListCounts(env); } catch {} }
+        if (slot % 4 === 0) await backfillItemGrams(env, 250); // 二字组存量回填：每 2 小时 250 条，写额度内慢慢补完自动切换
         if (slot % 4 === 2) await runPlayChecks(env, 60); // 每 2 小时查 60 条（与 6 小时采集轮错开），日 720 条
       } catch (e) {
         console.error("zxys-collect scheduled sync failed", e && e.message ? e.message : e);
