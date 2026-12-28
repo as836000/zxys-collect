@@ -817,7 +817,8 @@ function categoryById(id) {
 const CHAOJU_RE = /潮剧|潮汕戏|潮州戏/;
 // 2026-12-24 Lin 定潮剧分类填满：平台上有货（优酷搜潮剧 409 条、爱奇艺有苏六娘等），
 // 但分类页只出 items、平台网页卡不进分类，且经典剧名标题不含「潮剧」字样认不出类。
-const CHAOJU_CLASSICS = ["陈三五娘", "苏六娘", "龙井渡头", "五子挂帅", "玉堂春", "杜王斩子", "潇湘秋雨", "白兔记", "罗衫记", "三篙恨", "王莽篡位", "十仙庆寿", "一门三进士", "四郎探母", "辞郎洲", "荔镜记", "柴房会", "五女拜寿", "金花女", "审皇帝"];
+const CHAOJU_CLASSICS = ["陈三五娘", "苏六娘", "龙井渡头", "五子挂帅", "玉堂春", "杜王斩子", "潇湘秋雨", "白兔记", "罗衫记", "三篙恨", "王莽篡位", "十仙庆寿", "一门三进士", "四郎探母", "辞郎洲", "荔镜记", "柴房会", "五女拜寿", "金花女", "审皇帝",
+"刘明珠", "井边会", "春草闯堂", "闹钗", "刺梁冀", "赵少卿", "告亲夫", "李子长", "袁文正", "张古董", "王茂生", "刘璋", "林大钦", "包公铡侄", "红鬃烈马", "三娘教子", "秦香莲", "杨门女将", "穆桂英挂帅", "梁山伯与祝英台", "白蛇传", "西厢记", "牡丹亭", "桃花扇", "长生殿", "窦娥冤", "赵氏孤儿", "琵琶记", "荆钗记", "拜月亭", "杀狗记", "连环计", "凤仪亭", "三气周瑜", "空城计", "定军山", "打渔杀家", "苏武牧羊", "文姬归汉", "昭君出塞", "木兰从军", "岳母刺字", "满江红", "风波亭", "大宋宫词", "狸猫换太子", "七侠五义", "三侠五义", "施公案", "彭公案", "济公传", "八仙过海", "哪吒闹海", "西游记", "封神榜", "聊斋", "画皮", "倩女幽魂", "孟姜女", "牛郎织女", "天仙配", "女驸马", "孔雀东南飞", "杜十娘", "卖油郎", "珍珠塔", "碧玉簪", "玉蜻蜓", "落金扇", "双珠凤", "何文秀", "孟丽君", "再生缘", "蝴蝶杯", "血手印", "秦雪梅", "王宝钏", "薛平贵", "樊梨花", "薛仁贵", "罗通扫北", "樊江关", "白门楼", "辕门斩子", "失街亭", "斩马谡", "借东风", "草船借箭", "华容道", "单刀会", "群英会", "甘露寺", "回荆州", "祭江", "哭灵牌", "二进宫", "打金枝", "探皇陵", "铡美案", "赤桑镇", "乌盆记", "钓金龟", "打龙袍", "宇宙锋", "贺后骂殿", "探阴山", "断桥", "盗仙草", "金山寺", "雷峰塔", "游湖", "拾玉镯", "小放牛", "柜中缘", "朝阳沟", "李双双", "刘巧儿", "小二黑结婚", "白毛女", "洪湖赤卫队", "江姐", "沙家浜", "智取威虎山", "红灯记", "杜鹃山", "海港", "奇袭白虎团"];
 // 2026-12-27 Lin: 潮剧太少多扫点。爱奇艺潮剧多为 UGC 长视频(全剧分场/整场演出)，
 // 原只放行演唱会 UGC 所以分类只有个位数。现潮剧种子词放行 UGC 长视频：
 // 标题须有潮剧证据、时长>=10分钟、排唱段/伴奏/后台等碎片，成人硬排除不变。
@@ -1282,13 +1283,13 @@ function sortChaojuVods(vods) {
 }
 async function queryChaojuWebCards(env, limit) {
   try {
-    const classicCond = CHAOJU_CLASSICS.map(() => "title LIKE ?").join(" OR ");
+    const classicCond = CHAOJU_CLASSICS.slice(0, 20).map(() => "title LIKE ?").join(" OR "); // D1 绑定上限100，经典名只绑前20，其余靠 media_type=潮剧 入目录
     const res = await env.DB.prepare(
       "SELECT " + WEB_COLS + " FROM web_items WHERE play_url <> '' AND COALESCE(matched_vod_id,'') = '' AND title NOT LIKE '%暗潮%' AND (" +
       "media_type LIKE '%潮剧%' OR media_type LIKE '%潮汕戏%' OR title LIKE '%潮剧%' OR title LIKE '%潮汕戏%' OR title LIKE '%潮州戏%' OR " + classicCond +
       " OR (description LIKE '%潮剧%' AND play_from IN ('爱奇艺','腾讯视频','芒果TV','B站','AcFun')))" +
       " ORDER BY updated_at DESC, id DESC LIMIT ?"
-    ).bind(...CHAOJU_CLASSICS.map((c) => "%" + c + "%"), limit).all();
+    ).bind(...CHAOJU_CLASSICS.slice(0, 20).map((c) => "%" + c + "%"), limit).all();
     const seen = new Set(), out = [];
     for (const w of res.results || []) {
       if (!w.title || isAdultWebMeta(w) || isYoutubeWebItem(w) || isYoukuWebItem(w) || !isChaojuWebItem(w) || CHAOJU_UGC_JUNK_RE.test(w.title)) continue;
@@ -1542,11 +1543,11 @@ async function queryMergedListFresh(env, sp) {
       // 潮剧分类：items 之外带上平台网页卡（爱奇艺/优酷等采进来的，点开走 789 解析线）
       const tParam = (sp.get("t") || sp.get("type") || sp.get("cat") || sp.get("category") || "").trim();
       const isChaojuCat = !wd && (tParam === "潮剧" || tParam === String(CATEGORY_IDS["潮剧"]));
-      let cards = isChaojuCat ? await queryChaojuWebCards(env, 300) : [];
+      let cards = isChaojuCat ? await queryChaojuWebCards(env, 600) : [];
       if (cards.length && yearFilter) cards = cards.filter((w) => extractYear(w.year) === yearFilter);
       const q = await queryList(env, sp, {
         playableOnly: !wd,
-        ...(isChaojuCat ? { limit: 300, offset: 0 } : {}),
+        ...(isChaojuCat ? { limit: 600, offset: 0 } : {}),
       });
       const cands = await queryWebForRows(env, q.rows);
       const vods = q.rows.map((r) => toVod(enrichRowWithWeb(r, cands), false));
@@ -3644,6 +3645,36 @@ async function autoCollectWebOnSearch(env, ctx, keyword) {
     }
   }
 }
+
+// 2026-12-28 Lin 定潮剧慢慢加到 500：每 3 天一批 8 个剧名种子轮转采（爱奇艺+B站），
+// 潮剧卡数到 500 停；游标/上次时间存 settings，D1 只多几行写，成人过滤走原路不变。
+async function growChaojuBatch(env) {
+  try {
+    const rows = await env.DB.prepare("SELECT key, value, updated_at FROM settings WHERE key IN ('chaoju_grow_cursor','chaoju_grow_at')").all();
+    const m = {}; for (const r of rows.results || []) m[r.key] = r;
+    const last = m.chaoju_grow_at ? Date.parse(String(m.chaoju_grow_at.value).replace(' ', 'T') + 'Z') : 0;
+    if (last && Date.now() - last < 3 * 86400000) return;
+    const cnt = await env.DB.prepare("SELECT COUNT(*) AS n FROM web_items WHERE media_type='潮剧' AND play_url<>''").first();
+    if (cnt && Number(cnt.n) >= 500) return;
+    const srcs = await env.DB.prepare("SELECT id FROM web_sources WHERE enabled=1 AND site_key IN ('iqiyi','bilibili') ORDER BY id").all();
+    if (!(srcs.results || []).length) return;
+    let cursor = parseInt(m.chaoju_grow_cursor && m.chaoju_grow_cursor.value, 10) || 0;
+    const seeds = ['潮剧全剧', '广东潮剧院', '潮剧演唱会', ...CHAOJU_CLASSICS];
+    for (let i = 0; i < 8; i++) {
+      const kw = seeds[(cursor + i) % seeds.length];
+      for (const src of srcs.results) {
+        const payload = JSON.stringify({ keyword: kw });
+        const recent = await env.DB.prepare("SELECT id FROM collection_tasks WHERE source_id=? AND task_type='search' AND payload=? AND created_at > datetime('now','-3 days') LIMIT 1").bind(src.id, payload).first();
+        if (!recent) await env.DB.prepare("INSERT INTO collection_tasks (source_id,task_type,payload) VALUES (?,'search',?)").bind(src.id, payload).run();
+      }
+    }
+    cursor = (cursor + 8) % seeds.length;
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key,value,updated_at) VALUES ('chaoju_grow_cursor',?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')").bind(String(cursor)),
+      env.DB.prepare("INSERT INTO settings (key,value,updated_at) VALUES ('chaoju_grow_at',datetime('now'),datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')"),
+    ]);
+  } catch {}
+}
 async function runWebMaintenance(env) {
   // 日志清理：每天只跑一次（DELETE 全表扫日志表，每 30 分钟跑太烧 D1 读）
   if (Math.floor(Date.now() / (30 * 60 * 1000)) % 48 === 0) try { await env.DB.batch([
@@ -3654,6 +3685,7 @@ async function runWebMaintenance(env) {
   // 卡死的 running 任务（Worker 中途被杀）超过 30 分钟放回队列，避免永远堵住。
   try { await env.DB.prepare("UPDATE collection_tasks SET status='queued' WHERE status='running' AND started_at IS NOT NULL AND datetime(started_at, '+30 minutes') <= datetime('now')").run(); } catch {}
   // 每轮最多处理 2 个待办任务（每任务最多 20 网址），避免单次 Cron 占满 Worker 子请求预算。
+  await growChaojuBatch(env); // 潮剧渐进扩充排任务（3天一批，内部自限频）
   const pending = await env.DB.prepare("SELECT id FROM collection_tasks WHERE status='queued' ORDER BY attempts ASC, id ASC LIMIT 2").all();
   for (const row of (pending.results || [])) await runWebTask(env, row.id);
   // 到期来源按已入库详情页 URL 做轻量复查；每轮最多新建 2 个来源任务。
