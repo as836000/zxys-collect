@@ -862,6 +862,13 @@ function effectiveCategory(row) {
   return (row && row.category) || categoryOf(row && row.type_name, row && row.title);
 }
 function isHiddenCategoryRow(row) { return effectiveCategory(row) === HIDDEN_CATEGORY; }
+// 海报格式归一（2026-12-28 Lin 报潮剧海报拉不到）：爱奇艺图多为 .avif，老盒子/部分播放器解不了显空白；
+// 同地址换 .jpg 源站实测 200 出 jpeg。输出层统一换，不动库、零 D1。
+function normalizePic(u) {
+  const s = str(u).trim();
+  if (/iqiyipic\.com/i.test(s)) return s.replace(/\.(avif|webp)(?=\?|$)/i, ".jpg");
+  return s;
+}
 function toVod(row, detail) {
   const out = {
     vod_id: compositeId(row),
@@ -869,7 +876,7 @@ function toVod(row, detail) {
     vod_sub: [row.sub_title, row.type_name && row.type_name !== effectiveCategory(row) ? row.type_name : ""].filter(Boolean).join(" · "),
     type_id: categoryId(effectiveCategory(row)),
     type_name: effectiveCategory(row),
-    vod_pic: row.pic || "",
+    vod_pic: normalizePic(row.pic),
     vod_remarks: row.remarks || "",
     vod_year: row.year || "",
     vod_area: row.area || "",
@@ -1093,7 +1100,7 @@ function toWebVod(w, detail) {
     vod_sub: "",
     type_id: categoryId(isChaojuWebItem(w) ? "潮剧" : categoryOf(w.media_type || "", w.title)),
     type_name: isChaojuWebItem(w) ? "潮剧" : (w.media_type || "网页资料"),
-    vod_pic: w.image_url || "",
+    vod_pic: normalizePic(w.image_url),
     vod_remarks: rating ? "评分" + rating : "",
     vod_year: extractYear(w.year),
     vod_area: "",
@@ -4772,7 +4779,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v43" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v44" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
