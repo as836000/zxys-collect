@@ -280,6 +280,10 @@ async function cmsAuth(env, req, url) {
 // 范明明/米古两源合并，地方台只要广东这边），成人硬排除，凤凰排最前、中央次之、广东最后。
 const DEFAULT_LIVE_UPSTREAM = "https://cdn.jsdmirror.com/gh/CCSH/IPTV@main/live.txt";
 const EXTRA_LIVE_UPSTREAMS = [
+  // 2026-12-28 Lin 给 fty.json：其 lives 里 Supprise 列表含咪咕(miguvideo)线，
+  // Lin 定每台首线优先咪咕。咪咕签名线绑 IP、机房出口 403，首线直连(设备家里网)，
+  // 第二条仍本站代理最快线兜底；凤凰无咪咕线、组序凤凰最前不变。
+  "https://raw.githubusercontent.com/Supprise0901/TVBox_live/main/live.txt",
   "https://iptv-org.github.io/iptv/countries/cn.m3u",
   "https://live.fanmingming.com/tv/m3u/ipv6.m3u",
   "https://live.fanmingming.com/tv/m3u/index.m3u",
@@ -335,6 +339,7 @@ const GD_LIVE_RE = /^(广东卫视|广东珠江|珠江台|南方卫视|深圳卫
 function normalizeLiveName(raw) {
   let name = String(raw || '').replace(/\s+/g, '').replace(/\([^)]*\)/g, '').replace(/\[[^\]]*\]/g, '');
   if (/^GuangdongSatelliteTV$/i.test(name)) return '广东卫视';
+  if (name === '广东珠江频道') return '广东珠江';
   if (/^ShenzhenSatelliteTV$/i.test(name)) return '深圳卫视';
   if (/^GuangzhouTV$/i.test(name)) return '广州综合';
   name = name.replace(/(HD|SD|4K|超高清|高清)$/i, (m) => /^CCTV-?(4K|8K)$/i.test(name) ? m : '');
@@ -379,7 +384,9 @@ function filterLiveChannels(chans) {
 
 // 线路排序：https 直链优先，跳转域名/运营商 PLTV 靠后（实测 PLTV 超时、
 // cdn.163189.xyz/live/*/stream.m3u8 跳 expired.html 已死）
+function isMiguLine(u) { return /miguvideo\.com/i.test(String(u || '')); }
 function liveLineRank(u) {
+  if (isMiguLine(u)) return -100; // Lin 定首线咪咕
   let r = 0;
   try {
     const x = new URL(u);
@@ -524,8 +531,10 @@ async function orderLiveByProbe(env, chans) {
     const rankV = (c) => c._v === 'ok' ? 0 : c._v === 'dead' ? 2 : 1;
     probed.sort((a, b) => rankV(a) - rankV(b) || (a._ms || 99999) - (b._ms || 99999) || liveLineRank(a.url) - liveLineRank(b.url));
     const alive = probed.filter((c) => c._v !== 'dead');
-    // 有活线剔死线；全死才保留死线垫底（上游换 token 后下轮自愈，台不消失）
-    out.push(...alive, ...rest, ...(alive.length || rest.length ? [] : probed));
+    // 咪咕首线：机房探活 403 不算死(绑 IP)，强制排第一直连；其余按探活
+    const migu = [...probed, ...rest].filter((c) => isMiguLine(c.url)).slice(0, 1);
+    const others = [...alive, ...rest].filter((c) => !migu.includes(c));
+    out.push(...migu, ...others, ...(others.length || migu.length ? [] : probed));
   }
   return out;
 }
@@ -698,7 +707,7 @@ function buildLiveM3u(chans) {
   }
   return out;
 }
-// 直播列表存 D1 一行（settings.live_cache_v6，txt+m3u 一起）：边缘缓存按机房存、
+// 直播列表存 D1 一行（settings.live_cache_v7，txt+m3u 一起）：边缘缓存按机房存、
 // 命中不稳，探活重建要数秒不能让播放器等。读列表只读 1 行；超 2 小时先回旧表、
 // 后台重建（探活排序），下次拉就是新表。D1 写 1 行/2 小时，可忽略。
 async function buildLiveBodies(env, origin) {
@@ -725,7 +734,9 @@ async function buildLiveBodies(env, origin) {
     const n = perName.get(c.name) || 0;
     if (n >= 3) continue;
     perName.set(c.name, n + 1);
-    if (n === 0 && env.ADMIN_TOKEN) {
+    // 首线咪咕直连不代理(代理出口 403)；第一条非咪咕线走本站代理兜底
+    const wantProxy = env.ADMIN_TOKEN && !isMiguLine(c.url) && !outChans.some((o) => o.name === c.name && o.url.includes('/live/play.m3u8'));
+    if (wantProxy) {
       outChans.push({ name: c.name, url: await signedLiveUrl(env, origin, c.url, '/live/play.m3u8', 7 * 24 * 3600) });
     } else outChans.push({ name: c.name, url: c.url });
   }
@@ -733,7 +744,7 @@ async function buildLiveBodies(env, origin) {
 }
 async function refreshLiveCache(env, origin) {
   const bodies = await buildLiveBodies(env, origin);
-  await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('live_cache_v6', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')")
+  await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('live_cache_v7', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')")
     .bind(JSON.stringify(bodies)).run();
   return bodies;
 }
@@ -745,7 +756,7 @@ async function handleLive(env, req, url, ctx) {
   });
   let cached = null;
   try {
-    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='live_cache_v6'").first();
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='live_cache_v7'").first();
     if (row && row.value) cached = JSON.parse(row.value);
   } catch {}
   if (cached && cached.txt) {
