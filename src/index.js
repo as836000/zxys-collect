@@ -353,6 +353,7 @@ function filterLiveChannels(chans) {
   for (const c of chans) {
     const name = normalizeLiveName(c.name);
     if (!name || ADULT_BLOCK_RE.test(name)) continue;
+    if (/miguvideo\.com/i.test(c.url)) continue; // 咪咕签名绑生成者IP，别处403死线不输出(2026-12-29实测)
     if (!/凤凰/.test(name) && !/^CCTV-\d/i.test(name) && !/^CCTV-(4K|8K)$/i.test(name) && !/^CGTN/i.test(name) && !GD_LIVE_RE.test(name)) continue;
     const key = name + '|' + c.url;
     if (seen.has(key)) continue;
@@ -386,7 +387,7 @@ function filterLiveChannels(chans) {
 // cdn.163189.xyz/live/*/stream.m3u8 跳 expired.html 已死）
 function isMiguLine(u) { return /miguvideo\.com/i.test(String(u || '')); }
 function liveLineRank(u) {
-  if (isMiguLine(u)) return -100; // Lin 定首线咪咕
+  if (isMiguLine(u)) return 120; // 2026-12-29 实测咪咕签名绑生成者IP(client_ip)，Lin家403拉不到，降为末位备用，代理活线打头
   let r = 0;
   try {
     const x = new URL(u);
@@ -531,10 +532,9 @@ async function orderLiveByProbe(env, chans) {
     const rankV = (c) => c._v === 'ok' ? 0 : c._v === 'dead' ? 2 : 1;
     probed.sort((a, b) => rankV(a) - rankV(b) || (a._ms || 99999) - (b._ms || 99999) || liveLineRank(a.url) - liveLineRank(b.url));
     const alive = probed.filter((c) => c._v !== 'dead');
-    // 咪咕首线：机房探活 403 不算死(绑 IP)，强制排第一直连；其余按探活
-    const migu = [...probed, ...rest].filter((c) => isMiguLine(c.url)).slice(0, 1);
-    const others = [...alive, ...rest].filter((c) => !migu.includes(c));
-    out.push(...migu, ...others, ...(others.length || migu.length ? [] : probed));
+    // 咪咕线签名绑生成者IP、别处403，不再强制首线；探活排序自然落末位备用
+    const others = [...alive, ...rest];
+    out.push(...others, ...(others.length ? [] : probed));
   }
   return out;
 }
@@ -707,7 +707,7 @@ function buildLiveM3u(chans) {
   }
   return out;
 }
-// 直播列表存 D1 一行（settings.live_cache_v7，txt+m3u 一起）：边缘缓存按机房存、
+// 直播列表存 D1 一行（settings.live_cache_v9，txt+m3u 一起）：边缘缓存按机房存、
 // 命中不稳，探活重建要数秒不能让播放器等。读列表只读 1 行；超 2 小时先回旧表、
 // 后台重建（探活排序），下次拉就是新表。D1 写 1 行/2 小时，可忽略。
 async function buildLiveBodies(env, origin) {
@@ -744,7 +744,7 @@ async function buildLiveBodies(env, origin) {
 }
 async function refreshLiveCache(env, origin) {
   const bodies = await buildLiveBodies(env, origin);
-  await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('live_cache_v7', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')")
+  await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('live_cache_v9', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')")
     .bind(JSON.stringify(bodies)).run();
   return bodies;
 }
@@ -752,15 +752,15 @@ async function handleLive(env, req, url, ctx) {
   const wantM3u = /\.m3u8?$/.test(url.pathname) || url.searchParams.get('format') === 'm3u';
   const respond = (bodies) => new Response(wantM3u ? bodies.m3u : bodies.txt, {
     status: 200,
-    headers: { 'Content-Type': wantM3u ? 'application/vnd.apple.mpegurl; charset=utf-8' : 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=7200', 'X-Robots-Tag': 'noindex, nofollow', 'Access-Control-Allow-Origin': '*' },
+    headers: { 'Content-Type': wantM3u ? 'application/vnd.apple.mpegurl; charset=utf-8' : 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300', 'X-Robots-Tag': 'noindex, nofollow', 'Access-Control-Allow-Origin': '*' },
   });
   let cached = null;
   try {
-    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='live_cache_v7'").first();
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='live_cache_v9'").first();
     if (row && row.value) cached = JSON.parse(row.value);
   } catch {}
   if (cached && cached.txt) {
-    if (Date.now() - (cached.at || 0) > 2 * 3600 * 1000 && ctx && ctx.waitUntil) {
+    if (Date.now() - (cached.at || 0) > 30 * 60 * 1000 && ctx && ctx.waitUntil) {
       ctx.waitUntil(refreshLiveCache(env, url.origin).catch(() => {}));
     }
     return respond(cached);
