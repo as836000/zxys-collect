@@ -281,8 +281,8 @@ async function cmsAuth(env, req, url) {
 const DEFAULT_LIVE_UPSTREAM = "https://cdn.jsdmirror.com/gh/CCSH/IPTV@main/live.txt";
 const EXTRA_LIVE_UPSTREAMS = [
   // 2026-12-28 Lin 给 fty.json：其 lives 里 Supprise 列表含咪咕(miguvideo)线，
-  // Lin 定每台首线优先咪咕。咪咕签名线绑 IP、机房出口 403，首线直连(设备家里网)，
-  // 第二条仍本站代理最快线兜底；凤凰无咪咕线、组序凤凰最前不变。
+  // 曾定首线咪咕；2026-12-29 实测咪咕签名绑生成者 IP、Lin 家也 403，咪咕线已全过滤
+  // 不输出，首线改本站代理探活最快线；凤凰组序最前不变。
   "https://raw.githubusercontent.com/Supprise0901/TVBox_live/main/live.txt",
   "https://iptv-org.github.io/iptv/countries/cn.m3u",
   "https://live.fanmingming.com/tv/m3u/ipv6.m3u",
@@ -437,8 +437,9 @@ function parseMasterVariants(text, finalUrl) {
   }
   return out;
 }
-// 挑档：起播优先——非 HEVC 优先（老盒子/转译机兼容），码率封顶约 5Mbps 内挑最高
-// （分片不太大、首帧快，画质够电视看）；全超封顶挑最低码率；无码率信息挑 1080 内最高分辨率。
+// 挑档：起播优先——非 HEVC 优先（老盒子/转译机兼容），码率封顶约 3.2Mbps 内挑最高
+// （2026-12-29 Lin 报首线转 10 秒：分片 8–10 秒一个、4MB 多，首帧等整片下载，
+// 封顶降一档分片小约三分之一）；全超封顶挑最低码率；无码率信息挑 1080 内最高分辨率。
 function pickLiveVariant(variants) {
   if (!variants || !variants.length) return null;
   let pool = variants.filter((v) => !/hvc1|hev1/i.test(v.codecs || ''));
@@ -446,7 +447,7 @@ function pickLiveVariant(variants) {
   const bw = (v) => v.avgBandwidth || v.bandwidth || 0;
   const withBw = pool.filter((v) => bw(v) > 0);
   if (withBw.length) {
-    const under = withBw.filter((v) => bw(v) <= 5000000 && (!v.height || v.height <= 1080));
+    const under = withBw.filter((v) => bw(v) <= 3200000 && (!v.height || v.height <= 1080));
     if (under.length) return under.sort((a, b) => bw(b) - bw(a))[0];
     return withBw.sort((a, b) => bw(a) - bw(b))[0];
   }
@@ -502,37 +503,76 @@ async function probeLiveLine(env, rawUrl) {
   }
   clearTimeout(timer);
   const ttfb = Date.now() - t0;
+  // 排名分改首帧估时（2026-12-29）：只看列表/分片响应头会把 10 秒大分片线排第一，
+  // 播放器要等整片下完才出画。分片大小从 Content-Range 总长取（无则按时长估），
+  // 按 1.5MB/s 折算下载耗时加进分数，小分片/低码率线自然靠前。
+  let segBytes = 0;
+  const cr = res.headers.get('Content-Range') || '';
+  const crm = cr.match(/\/(\d+)\s*$/);
+  if (crm) segBytes = parseInt(crm[1], 10) || 0;
+  if (!segBytes) segBytes = parseInt(res.headers.get('Content-Length') || '0', 10) || 0;
+  if (!segBytes) {
+    const durs = [...text.matchAll(/#EXTINF:([\d.]+)/g)].map((m) => parseFloat(m[1]));
+    segBytes = Math.round((durs.length ? durs[durs.length - 1] : 6) * 450000);
+  }
   try { if (res.body) await res.body.cancel(); } catch {}
-  if (res.ok || res.status === 206) return { verdict: 'ok', ms: ttfb };
+  if (res.ok || res.status === 206) return { verdict: 'ok', ms: ttfb + Math.round(segBytes / 1500) };
   return { verdict: 'unknown', ms: 9000 + ttfb };
 }
-async function orderLiveByProbe(env, chans) {
+// 探活结果存 D1 一行轮转更新（2026-12-29 Lin 报首线转 10 秒才出）：
+// 原来一次重建探全部 ~150 条线、每条 2–3 个子请求，远超免费档单次调用
+// 50 个子请求上限，后半频道根本没探到，死线排首线等播放器超时换线。
+// 现每轮只探最旧的 12 条（≤36 子请求+5 上游），结果存 settings.live_probe_v1，
+// 排序用存量结果；cron 每小时 + 拉列表刷新时各轮转一批，几小时全覆盖，
+// 之后最旧优先保持新鲜。D1 每轮读 1 行写 1 行。
+const LIVE_PROBE_BUDGET = 12;
+async function loadLiveProbe(env) {
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='live_probe_v1'").first();
+    if (row && row.value) return JSON.parse(row.value) || {};
+  } catch {}
+  return {};
+}
+async function orderLiveByProbe(env, chans, budget) {
+  const stored = await loadLiveProbe(env);
   const byName = new Map();
   for (const c of chans) { if (!byName.has(c.name)) byName.set(c.name, []); byName.get(c.name).push(c); }
-  const probeBatch = async (jobs) => {
-    for (let i = 0; i < jobs.length; i += 24) {
-      await Promise.all(jobs.slice(i, i + 24).map(async (c) => {
-        const r = await probeLiveLine(env, c.url).catch(() => ({ verdict: 'unknown', ms: 99999 }));
-        c._v = r.verdict; c._ms = r.ms;
-      }));
-    }
-  };
-  const jobs = [];
-  for (const list of byName.values()) for (const c of list.slice(0, 4)) jobs.push(c);
-  await probeBatch(jobs);
-  // 前 4 条无一活线时补探其余候选（别让活线排在死线后被输出上限截掉）
-  const extra = [];
+  const now = Date.now();
+  const candidates = [];
+  let chanIdx = 0;
   for (const list of byName.values()) {
-    if (list.length > 4 && !list.slice(0, 4).some((c) => c._v === 'ok')) extra.push(...list.slice(4));
+    list.slice(0, 4).forEach((c, i) => {
+      const s = stored[c.url];
+      if (s) { c._v = s.v; c._ms = s.ms; }
+      candidates.push({ c, at: s ? (s.at || 0) : 0, chanIdx, i });
+    });
+    chanIdx++;
   }
-  if (extra.length) await probeBatch(extra);
+  const jobs = candidates
+    .filter((j) => now - j.at > 30 * 60 * 1000)
+    .sort((a, b) => a.at - b.at || a.i - b.i || a.chanIdx - b.chanIdx)
+    .slice(0, budget == null ? LIVE_PROBE_BUDGET : budget)
+    .map((j) => j.c);
+  if (jobs.length) {
+    await Promise.all(jobs.map(async (c) => {
+      const r = await probeLiveLine(env, c.url).catch(() => ({ verdict: 'unknown', ms: 99999 }));
+      c._v = r.verdict; c._ms = r.ms;
+      stored[c.url] = { v: r.verdict, ms: r.ms, at: now };
+    }));
+    // 修剪：48 小时前的扔掉，总量封顶 400 条留最新
+    const entries = Object.entries(stored).filter(([, s]) => now - (s.at || 0) < 48 * 3600 * 1000)
+      .sort((a, b) => (b[1].at || 0) - (a[1].at || 0)).slice(0, 400);
+    try {
+      await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('live_probe_v1', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')")
+        .bind(JSON.stringify(Object.fromEntries(entries))).run();
+    } catch {}
+  }
   const out = [];
   for (const list of byName.values()) {
     const probed = list.filter((c) => c._v), rest = list.filter((c) => !c._v);
     const rankV = (c) => c._v === 'ok' ? 0 : c._v === 'dead' ? 2 : 1;
     probed.sort((a, b) => rankV(a) - rankV(b) || (a._ms || 99999) - (b._ms || 99999) || liveLineRank(a.url) - liveLineRank(b.url));
     const alive = probed.filter((c) => c._v !== 'dead');
-    // 咪咕线签名绑生成者IP、别处403，不再强制首线；探活排序自然落末位备用
     const others = [...alive, ...rest];
     out.push(...others, ...(others.length ? [] : probed));
   }
@@ -607,7 +647,7 @@ async function rewriteLivePlaylist(env, origin, text, finalUrl, isMaster) {
   const lines = await Promise.all(jobs); // 并行签名，段多时不串行等 HMAC
   return lines.join('\n') + '\n';
 }
-async function handleLivePlay(env, req, url) {
+async function handleLivePlay(env, req, url, ctx) {
   const rawUrl = await verifyLiveSig(env, url);
   if (!rawUrl) return json({ error: "unauthorized" }, 401);
   try {
@@ -616,13 +656,13 @@ async function handleLivePlay(env, req, url) {
     const cachedVar = liveVariantCache.get(rawUrl);
     if (cachedVar && Date.now() - cachedVar.at < 45000) {
       try {
-        const r = await fetchPlaylistText(env, cachedVar.url, 3000);
+        const r = await fetchPlaylistText(env, cachedVar.url, 2000);
         if (r.text.includes('#EXTM3U') && !/#EXT-X-STREAM-INF/.test(r.text)) { text = r.text; finalUrl = r.finalUrl; }
       } catch {}
       if (!text) liveVariantCache.delete(rawUrl);
     }
     if (!text) {
-      ({ text, finalUrl } = await fetchPlaylistText(env, rawUrl, 3000)); // 3 秒拿不到列表判慢线，快速 fail-open 让播放器换线
+      ({ text, finalUrl } = await fetchPlaylistText(env, rawUrl, 1800)); // 1.8 秒拿不到列表判慢线，快速 fail-open 让播放器换线（2026-12-29 首线转 10 秒）
       if (!text.includes('#EXTM3U')) throw new Error('not a playlist');
       // master 跟进：最多两层嵌套；独立音轨/字幕轨（EXT-X-MEDIA 带 URI）不压平
       for (let depth = 0; depth < 2 && /#EXT-X-STREAM-INF/.test(text); depth++) {
@@ -630,7 +670,7 @@ async function handleLivePlay(env, req, url) {
         const v = pickLiveVariant(parseMasterVariants(text, finalUrl));
         if (!v) break;
         let r;
-        try { r = await fetchPlaylistText(env, v.url, 3000); } catch { break; }
+        try { r = await fetchPlaylistText(env, v.url, 1500); } catch { break; }
         if (!r.text.includes('#EXTM3U')) break;
         if (liveVariantCache.size > 200) liveVariantCache.clear();
         liveVariantCache.set(rawUrl, { url: v.url, at: Date.now() });
@@ -639,6 +679,28 @@ async function handleLivePlay(env, req, url) {
     }
     const isMaster = /#EXT-X-STREAM-INF/.test(text);
     const out = await rewriteLivePlaylist(env, url.origin, text, finalUrl, isMaster);
+    // 预热尾部分片到本机房边缘缓存（2026-12-29 起播慢）：播放器拿到列表后
+    // 紧接着拉分片，预热与它并行跑，后续分片命中缓存不用再等上游。
+    if (!isMaster && ctx && ctx.waitUntil) {
+      const segUrls = liveMediaSegmentUrls(text, finalUrl).slice(-3);
+      ctx.waitUntil(Promise.all(segUrls.map(async (segUrl) => {
+        if (validateUpstreamUrl(segUrl, env)) return;
+        const cacheKey = new Request(url.origin + '/live-seg-cache?u=' + encodeURIComponent(segUrl));
+        try { if (await caches.default.match(cacheKey)) return; } catch {}
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        try {
+          const r = await fetch(segUrl, { redirect: 'follow', signal: ctrl.signal,
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'Accept': '*/*' } });
+          if (r.ok && r.body) {
+            const h = { 'Content-Type': r.headers.get('Content-Type') || 'video/mp2t', 'Cache-Control': 'public, max-age=3600', 'Access-Control-Allow-Origin': '*' };
+            const cl = r.headers.get('Content-Length');
+            if (cl && !r.headers.get('Content-Encoding')) h['Content-Length'] = cl;
+            await caches.default.put(cacheKey, new Response(r.body, { status: 200, headers: h }));
+          } else if (r.body) await r.body.cancel();
+        } catch {} finally { clearTimeout(timer); }
+      })).catch(() => {}));
+    }
     return new Response(out, {
       status: 200,
       headers: { "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8", "Cache-Control": "public, max-age=2", "Access-Control-Allow-Origin": "*" },
@@ -659,7 +721,7 @@ async function handleLiveSeg(env, req, url, ctx) {
     try { const hit = await caches.default.match(cacheKey); if (hit) return hit; } catch {}
   }
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 7000);
+  const timer = setTimeout(() => ctrl.abort(), 5000);
   const upHeaders = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "Accept": "*/*" };
   if (range) upHeaders['Range'] = range;
   let res;
@@ -727,7 +789,7 @@ async function buildLiveBodies(env, origin, skipProbe) {
   const texts = await Promise.all([cfg.upstream, ...EXTRA_LIVE_UPSTREAMS].map(u => fetchOne(u).catch(() => '')));
   if (!texts.some(t => t)) throw new Error('直播列表拉取失败：全部上游不可达');
   const filtered = filterLiveChannels(texts.flatMap(t => t ? parseLiveChannels(t) : []));
-  const chans = skipProbe ? filtered : await orderLiveByProbe(env, filtered);
+  const chans = await orderLiveByProbe(env, filtered, skipProbe ? 0 : undefined);
   if (!chans.length) throw new Error('直播上游里没找到凤凰/中央/广东频道');
   const outChans = [];
   const perName = new Map();
@@ -735,7 +797,7 @@ async function buildLiveBodies(env, origin, skipProbe) {
     const n = perName.get(c.name) || 0;
     if (n >= 3) continue;
     perName.set(c.name, n + 1);
-    // 首线咪咕直连不代理(代理出口 403)；第一条非咪咕线走本站代理兜底
+    // 每台第一条（探活首帧最快）走本站代理，其余直连备用
     const wantProxy = env.ADMIN_TOKEN && !isMiguLine(c.url) && !outChans.some((o) => o.name === c.name && o.url.includes('/live/play.m3u8'));
     if (wantProxy) {
       outChans.push({ name: c.name, url: await signedLiveUrl(env, origin, c.url, '/live/play.m3u8', 7 * 24 * 3600) });
@@ -761,7 +823,7 @@ async function handleLive(env, req, url, ctx) {
     if (row && row.value) cached = JSON.parse(row.value);
   } catch {}
   if (cached && cached.txt) {
-    if (Date.now() - (cached.at || 0) > 30 * 60 * 1000 && ctx && ctx.waitUntil) {
+    if (Date.now() - (cached.at || 0) > 3 * 60 * 1000 && ctx && ctx.waitUntil) {
       ctx.waitUntil(refreshLiveCache(env, url.origin).catch(() => {}));
     }
     return respond(cached);
@@ -4920,7 +4982,7 @@ async function handleRequest(req, env, ctx) {
   }
   if ((path === "/live/play.m3u8" || path === "/live/seg.ts") && (method === "GET" || method === "HEAD")) {
     try {
-      return path === "/live/play.m3u8" ? await handleLivePlay(env, req, url) : await handleLiveSeg(env, req, url, ctx);
+      return path === "/live/play.m3u8" ? await handleLivePlay(env, req, url, ctx) : await handleLiveSeg(env, req, url, ctx);
     } catch { return json({ error: "live proxy failed" }, 500); }
   }
   if ((path === "/m3u8" || path === "/m3u8/play.m3u8") && (method === "GET" || method === "HEAD")) {
@@ -4992,6 +5054,16 @@ export default {
         if (slot % 12 === 0) { await syncCronBatch(env); await runWebMaintenance(env); try { await refreshListCounts(env); } catch {} }
         if (slot % 4 === 0) await backfillItemGrams(env, 150); // 二字组存量回填：每 2 小时 250 条，写额度内慢慢补完自动切换
         if (slot % 4 === 2) await runPlayChecks(env, 60); // 每 2 小时查 60 条（与 6 小时采集轮错开），日 720 条
+        // 直播表预热+探活轮转（2026-12-29 首线慢）：奇数槽是空档，每小时刷一次，
+        // 每轮探最旧 12 条线，死线不排首线。origin 从现表代理地址取（主/备用各用各的）。
+        if (slot % 2 === 1) {
+          try {
+            const row = await env.DB.prepare("SELECT value FROM settings WHERE key='live_cache_v9'").first();
+            const txt = row && row.value ? (JSON.parse(row.value).txt || '') : '';
+            const m = txt.match(/,(https:\/\/[^/,\s]+)\/live\/play\.m3u8/);
+            if (m) await refreshLiveCache(env, m[1]);
+          } catch {}
+        }
       } catch (e) {
         console.error("zxys-collect scheduled sync failed", e && e.message ? e.message : e);
       }
