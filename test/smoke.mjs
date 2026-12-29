@@ -320,7 +320,8 @@ const sameList = (searchSame.data.list || []).filter((x) => x.vod_name === "测�
 check("search same-title dedupe playable first", sameList.length === 1 && sameList[0].vod_id !== "106", JSON.stringify(searchSame.data.list));
 const detailMerged = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(std.id + ":106")));
 const dm0 = (detailMerged.data.list || [])[0] || {};
-check("detail merges same-title lines playable first", (dm0.vod_play_from || "").startsWith("测试线路") && (dm0.vod_play_from || "").includes("m3u8线"), JSON.stringify(dm0.vod_play_from));
+// 死线新逻辑（2026-12-27）：106 已标 dead 且有能播替代（101 测试线路），死线整组不输出，不再逐条等看门狗
+check("detail merges same-title lines playable first, dead lines dropped", (dm0.vod_play_from || "").startsWith("测试线路") && !(dm0.vod_play_from || "").includes("m3u8线") && !(dm0.vod_play_url || "").includes("dead106"), JSON.stringify(dm0.vod_play_from));
 // 量子死线屏蔽：只有量子条目的片搜索标注暂无可用线路、详情不输出 liangzi/lzm3u8
 const searchLz = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("量子独有剧")));
 const lzHit = (searchLz.data.list || []).find((x) => x.vod_name === "量子独有剧");

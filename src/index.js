@@ -1446,6 +1446,36 @@ async function backfillItemGrams(env, chunkItems) {
 }
 // 分类/年份/首页计数预计算存 settings 一行（采集轮刷新），列表与分类不再每次 GROUP BY/COUNT 扫表
 let listCountsCache = { at: 0, map: null };
+let listCountsDirty = false;
+// 计数刷新频率是既定省 D1 设计（采集轮 6 小时刷一次，Lin 定），不改频率。
+// 只修口径：新入库/分类年份变化的增量先记 pending，下次读计数时叠加到预计算 map 上，
+// total 立刻含新片，不触发 GROUP BY 扫表（2026-12-29 smoke t/year total 各少 1 的根因）
+let pendingCountsDelta = null;
+function countsDeltaAdd(catName, yearText, title, typeName, sign) {
+  if (!pendingCountsDelta) pendingCountsDelta = { cat: {}, year: {}, catYear: {}, home: 0, chaoItems: 0 };
+  const d = pendingCountsDelta, y = extractYear(yearText) ? parseInt(extractYear(yearText), 10) : 0;
+  if (catName && catName !== HIDDEN_CATEGORY) { d.cat[catName] = (d.cat[catName] || 0) + sign; d.home += sign; }
+  if (y > 0 && catName !== HIDDEN_CATEGORY) d.year[y] = (d.year[y] || 0) + sign;
+  if (catName) d.catYear[catName + "|" + y] = (d.catYear[catName + "|" + y] || 0) + sign;
+  if (catName === "潮剧" || /潮剧|潮汕戏/.test(str(typeName) + str(title))) d.chaoItems += sign;
+}
+function applyPendingCountsDelta(map) {
+  if (!map || !pendingCountsDelta) return map;
+  const d = pendingCountsDelta; pendingCountsDelta = null;
+  for (const k in d.cat) map.cat[k] = Math.max(0, (map.cat[k] || 0) + d.cat[k]);
+  for (const k in d.year) map.year[k] = Math.max(0, (map.year[k] || 0) + d.year[k]);
+  for (const k in d.catYear) map.catYear[k] = Math.max(0, (map.catYear[k] || 0) + d.catYear[k]);
+  map.home = Math.max(0, (map.home || 0) + d.home);
+  map.chaoItems = Math.max(0, (map.chaoItems || 0) + d.chaoItems);
+  return map;
+}
+// 删源等无法增量算的才标脏，下次读时全量刷一次（低频管理操作）；普通入库走增量不标脏
+function invalidateListCaches(full) {
+  if (full) listCountsDirty = true;
+  try { countCache.clear(); } catch {}
+  try { mergedListCache.clear(); } catch {}
+  try { classesCache = { at: 0, cls: null }; } catch {}
+}
 async function refreshListCounts(env) {
   const playable = "play_url <> '' AND COALESCE(check_status,'') <> 'dead' AND COALESCE(check_fails,0)=0 AND NOT " + UNUSABLE_SQL;
   const res = await env.DB.prepare(
@@ -1472,16 +1502,26 @@ async function refreshListCounts(env) {
   await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('list_counts_v1',?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')")
     .bind(JSON.stringify(map)).run();
   listCountsCache = { at: Date.now(), map };
+  listCountsDirty = false;
+  pendingCountsDelta = null; // 全量重算已含增量
   return map;
 }
 async function listCounts(env) {
-  if (listCountsCache.map && Date.now() - listCountsCache.at < 600000) return listCountsCache.map;
+  if (listCountsCache.map && Date.now() - listCountsCache.at < 600000 && !listCountsDirty) return applyPendingCountsDelta(listCountsCache.map);
   try {
     const row = await env.DB.prepare("SELECT value FROM settings WHERE key='list_counts_v1'").first();
     const map = row && row.value ? JSON.parse(row.value) : null;
-    if (map && Date.now() - (map.at || 0) < 43200000) { listCountsCache = { at: Date.now(), map }; return map; }
+    if (map && Date.now() - (map.at || 0) < 43200000 && !listCountsDirty) {
+      const hadDelta = !!pendingCountsDelta;
+      applyPendingCountsDelta(map);
+      listCountsCache = { at: Date.now(), map };
+      if (hadDelta) { // 增量落盘一行，下次冷 isolate 读到的 total 也含新片（不改 6 小时全量刷新频率）
+        try { await env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('list_counts_v1',?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')").bind(JSON.stringify(map)).run(); } catch {}
+      }
+      return map;
+    }
     return await refreshListCounts(env);
-  } catch { return listCountsCache.map; }
+  } catch { return listCountsCache.map ? applyPendingCountsDelta(listCountsCache.map) : null; }
 }
 function buildWhere(sp, excludeIds, playableOnly, useGrams) {
   const conds = [], binds = []; // 成人硬排除在入库侧，输出侧 JS 过滤；SQL 里 10 条 NOT LIKE 会逼全表扫、烧 D1 读额度
@@ -2376,14 +2416,35 @@ const UPSERT_SQL =
   // D1 省写：字段全没变就不写（Cron/现搜重复入库不烧写额度、不 churn updated_at）
   "WHERE items.title IS NOT excluded.title OR items.sub_title IS NOT excluded.sub_title OR items.type_id IS NOT excluded.type_id OR items.type_name IS NOT excluded.type_name OR items.category IS NOT excluded.category OR items.year IS NOT excluded.year OR items.area IS NOT excluded.area OR items.lang IS NOT excluded.lang OR items.pic IS NOT excluded.pic OR items.remarks IS NOT excluded.remarks OR items.content IS NOT excluded.content OR items.actor IS NOT excluded.actor OR items.director IS NOT excluded.director OR items.play_from IS NOT excluded.play_from OR items.play_url IS NOT excluded.play_url OR items.down_from IS NOT excluded.down_from OR items.down_url IS NOT excluded.down_url OR items.source_time IS NOT excluded.source_time";
 async function upsertItems(env, sourceId, items) {
-  let n = 0;
+  let n = 0, changed = 0;
   for (let i = 0; i < items.length; i += 40) {
     const chunk = items.slice(i, i + 40);
-    await env.DB.batch(chunk.map((it) =>
+    // 入库前按唯一键查旧行（走索引、每批最多 40 行），算计数增量：新片/分类年份/能播变化才记
+    let oldMap = new Map();
+    try {
+      const ph = chunk.map(() => "?").join(",");
+      const old = await env.DB.prepare("SELECT source_vod_id, category, year, title, type_name, play_from, play_url, check_status, check_fails, checked_at FROM items WHERE source_id=? AND source_vod_id IN (" + ph + ")")
+        .bind(sourceId, ...chunk.map((it) => it.source_vod_id)).all();
+      oldMap = new Map((old.results || []).map((r) => [String(r.source_vod_id), r]));
+    } catch {}
+    const res = await env.DB.batch(chunk.map((it) =>
       env.DB.prepare(UPSERT_SQL).bind(sourceId, it.source_vod_id, it.title, it.sub_title, it.type_id, it.type_name, it.category || categoryOf(it.type_name, it.title), it.year, it.area, it.lang, it.pic, it.remarks, it.content, it.actor, it.director, it.play_from, it.play_url, it.down_from, it.down_url, it.source_time, it.raw_json)
     ));
+    chunk.forEach((it, idx) => {
+      const ch = (res && res[idx] && res[idx].meta && res[idx].meta.changes) || 0;
+      changed += ch;
+      if (!ch) return; // 字段全没变，计数不变
+      const old = oldMap.get(String(it.source_vod_id));
+      const newCat = it.category || categoryOf(it.type_name, it.title);
+      const newPlayable = !!it.play_url && hasUsableLine({ play_url: it.play_url, play_from: it.play_from, checked_at: old && old.checked_at, check_fails: old && old.check_fails, check_status: old && old.check_status })
+        && !(old && (old.check_status === "dead" || Number(old.check_fails) > 0));
+      const oldPlayable = !!old && !!old.play_url && old.check_status !== "dead" && !(Number(old.check_fails) > 0) && hasUsableLine(old);
+      if (oldPlayable) countsDeltaAdd(old.category, old.year, old.title, old.type_name, -1);
+      if (newPlayable) countsDeltaAdd(newCat, it.year, it.title, it.type_name, 1);
+    });
     n += chunk.length;
   }
+  if (changed > 0) invalidateListCaches();
   return n;
 }
 // 搜索/详情透传入库：上游列表项字段常不全（无播放地址等），空字段保留本地已有值，避免冲掉已采数据
@@ -2858,7 +2919,7 @@ async function runPlayChecks(env, limit) {
       } catch {}
     }));
   }
-  if (newlyDead || ok) mergedListCache.clear();
+  if (newlyDead || ok) invalidateListCaches();
   return { checked: rows.length, ok, dead, unknown, newly_dead: newlyDead };
 }
 
@@ -3640,7 +3701,7 @@ async function runWebTask(env, taskId) {
         if (!pfResults.length) throw new Error('该平台没有采到相关专辑/长视频');
         await env.DB.prepare("UPDATE web_sources SET last_collect_at=datetime('now'),last_error='',updated_at=datetime('now') WHERE id=?").bind(source.id).run();
         await env.DB.prepare("UPDATE collection_tasks SET status='success',finished_at=datetime('now'),error='' WHERE id=?").bind(taskId).run();
-        mergedListCache.clear();
+        invalidateListCaches();
         return;
       }
       if (source.site_key === 'wpzsou' || sourceHost === 'wpzsou.com') {
@@ -3648,7 +3709,7 @@ async function runWebTask(env, taskId) {
         if (!wpzResults.length) throw new Error('云盘智搜没有采到可用的网盘分享');
         await env.DB.prepare("UPDATE web_sources SET last_collect_at=datetime('now'),last_error='',updated_at=datetime('now') WHERE id=?").bind(source.id).run();
         await env.DB.prepare("UPDATE collection_tasks SET status='success',finished_at=datetime('now'),error='' WHERE id=?").bind(taskId).run();
-        mergedListCache.clear();
+        invalidateListCaches();
         return;
       }
       const page = await fetchPublicHtml(searchUrl, env); const finalSearchHost = new URL(page.finalUrl).hostname;
@@ -3658,7 +3719,7 @@ async function runWebTask(env, taskId) {
         if (!tgResults.length) throw new Error('TG频道没有采到相关网盘资料');
         await env.DB.prepare("UPDATE web_sources SET last_collect_at=datetime('now'),last_error='',updated_at=datetime('now') WHERE id=?").bind(source.id).run();
         await env.DB.prepare("UPDATE collection_tasks SET status='success',finished_at=datetime('now'),error='' WHERE id=?").bind(taskId).run();
-        mergedListCache.clear();
+        invalidateListCaches();
         return;
       }
       const links = [...page.html.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
@@ -3675,7 +3736,7 @@ async function runWebTask(env, taskId) {
     if (!results.length && !rest.length) throw new Error('本任务没有成功采集到影视资料');
     await env.DB.prepare("UPDATE web_sources SET last_collect_at=datetime('now'),last_error='',updated_at=datetime('now') WHERE id=?").bind(source.id).run();
     await env.DB.prepare("UPDATE collection_tasks SET status='success',finished_at=datetime('now'),error='' WHERE id=?").bind(taskId).run();
-    mergedListCache.clear();
+    invalidateListCaches();
   } catch (e) {
     const msg = String(e.message || e).slice(0, 1000);
     // 确定性无结果（该词该源就是没采到/没链接/被硬排除）重试也不会变，直接 failed 不回队列；
@@ -3829,11 +3890,16 @@ async function handleAdmin(env, req, url, ctx) {
     const badTpl = validateSearchTemplate(tpl, normalized, env); if (badTpl) return json({ error: badTpl }, 400);
     // 通用站先探 MacCMS provide 接口：认出来直接当播放源入库，搜索现搜+详情线路自动跟上
     // （2026-12-24 电影天堂 dyttzy.tv 被猜成 vodsearch 模板 404、加了没进线路的教训）
-    if (siteKey === 'generic') {
+    // 只在模板是前端猜的 vodsearch 式（或没填）时才探：用户明确填了搜索模板就是要当网页源采，
+    // 同站就算有 provide 接口也不能劫持（小宝式网页线路、假网页源 smoke 13 项连锁挂的根因，2026-12-29）
+    const guessedTpl = !tpl || /\/vodsearch\/-+\.html\?wd=\{keyword\}$/.test(tpl);
+    if (siteKey === 'generic' && guessedTpl) {
       try {
         const apiUrl = normalized + '/api.php/provide/vod/';
         const probe = await fetchUpstreamJson(apiUrl + '?ac=list&at=json', env, { timeoutMs: 8000, attempts: 1 });
-        if (probe && Number(probe.code) === 1 && Array.isArray(probe.list) && probe.list.length) {
+        if (probe && Number(probe.code) === 1 && Array.isArray(probe.list) && probe.list.length
+          && Array.isArray(probe.class) && probe.class.length
+          && probe.list.some((x) => x && (x.vod_id !== undefined) && str(x.vod_name).trim())) {
           const exist = await env.DB.prepare('SELECT * FROM sources WHERE api_url=?').bind(apiUrl).first();
           if (exist) {
             if (!exist.enabled) await env.DB.prepare("UPDATE sources SET enabled=1,updated_at=datetime('now') WHERE id=?").bind(exist.id).run();
@@ -3999,6 +4065,7 @@ async function handleAdmin(env, req, url, ctx) {
         env.DB.prepare("DELETE FROM items WHERE source_id=?").bind(id),
         env.DB.prepare("DELETE FROM sources WHERE id=?").bind(id),
       ]);
+      invalidateListCaches(true);
       return json({ deleted: id });
     }
     return json({ error: "不支持的方法" }, 405);
