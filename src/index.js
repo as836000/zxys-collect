@@ -710,7 +710,7 @@ function buildLiveM3u(chans) {
 // 直播列表存 D1 一行（settings.live_cache_v9，txt+m3u 一起）：边缘缓存按机房存、
 // 命中不稳，探活重建要数秒不能让播放器等。读列表只读 1 行；超 2 小时先回旧表、
 // 后台重建（探活排序），下次拉就是新表。D1 写 1 行/2 小时，可忽略。
-async function buildLiveBodies(env, origin) {
+async function buildLiveBodies(env, origin, skipProbe) {
   const cfg = await getLiveConfig(env);
   if (validateUpstreamUrl(cfg.upstream, env)) throw new Error('直播上游地址不合法');
   const fetchOne = async (u) => {
@@ -726,7 +726,8 @@ async function buildLiveBodies(env, origin) {
   };
   const texts = await Promise.all([cfg.upstream, ...EXTRA_LIVE_UPSTREAMS].map(u => fetchOne(u).catch(() => '')));
   if (!texts.some(t => t)) throw new Error('直播列表拉取失败：全部上游不可达');
-  const chans = await orderLiveByProbe(env, filterLiveChannels(texts.flatMap(t => t ? parseLiveChannels(t) : [])));
+  const filtered = filterLiveChannels(texts.flatMap(t => t ? parseLiveChannels(t) : []));
+  const chans = skipProbe ? filtered : await orderLiveByProbe(env, filtered);
   if (!chans.length) throw new Error('直播上游里没找到凤凰/中央/广东频道');
   const outChans = [];
   const perName = new Map();
@@ -765,8 +766,22 @@ async function handleLive(env, req, url, ctx) {
     }
     return respond(cached);
   }
+  // 2026-12-29 冷启动不许同步探活重建（换缓存键后首拉挂几十秒）：先回旧版缓存，
+  // 没有旧表就快速建表(不探活)先回，探活版后台刷新覆盖。
   try {
-    return respond(await refreshLiveCache(env, url.origin));
+    const old = await env.DB.prepare("SELECT value FROM settings WHERE key IN ('live_cache_v8','live_cache_v7','live_cache_v6') ORDER BY key DESC LIMIT 1").first();
+    if (old && old.value) {
+      const bodies = JSON.parse(old.value);
+      if (bodies && bodies.txt) {
+        if (ctx && ctx.waitUntil) ctx.waitUntil(refreshLiveCache(env, url.origin).catch(() => {}));
+        return respond(bodies);
+      }
+    }
+  } catch {}
+  try {
+    const quick = await buildLiveBodies(env, url.origin, true);
+    if (ctx && ctx.waitUntil) ctx.waitUntil(refreshLiveCache(env, url.origin).catch(() => {}));
+    return respond(quick);
   } catch (e) {
     return json({ error: String(e && e.message || e) }, 502);
   }
