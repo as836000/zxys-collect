@@ -471,7 +471,8 @@ async function probeLiveLine(env, rawUrl) {
     ({ text, finalUrl } = await fetchPlaylistText(env, rawUrl, 2000));
   } catch (e) {
     const msg = String(e && e.message || e);
-    if ((e && (e.dead || e.status === 404 || e.status === 410)) || /dns|resolve|enotfound|getaddrinfo|name_not_resolved/i.test(msg)) return { verdict: 'dead', ms: 99999 };
+    // 首线走本站代理，探活就是代理路径：403 在代理上就是播不了，判死别排首线
+    if ((e && (e.dead || e.status === 403 || e.status === 404 || e.status === 410)) || /dns|resolve|enotfound|getaddrinfo|name_not_resolved/i.test(msg)) return { verdict: 'dead', ms: 99999 };
     return { verdict: 'unknown', ms: 99999 };
   }
   if (!text.includes('#EXTM3U')) return { verdict: 'dead', ms: 99999 }; // 跳 expired.html 之类假活
@@ -572,9 +573,13 @@ async function orderLiveByProbe(env, chans, budget) {
     const probed = list.filter((c) => c._v), rest = list.filter((c) => !c._v);
     const rankV = (c) => c._v === 'ok' ? 0 : c._v === 'dead' ? 2 : 1;
     probed.sort((a, b) => rankV(a) - rankV(b) || (a._ms || 99999) - (b._ms || 99999) || liveLineRank(a.url) - liveLineRank(b.url));
-    const alive = probed.filter((c) => c._v !== 'dead');
-    const others = [...alive, ...rest];
-    out.push(...others, ...(others.length ? [] : probed));
+    // 排序：探活活线 → 未探候选 → 探失败(unknown) → 死线。探失败的线别挡在
+    // 未探线前面当首线等超时（2026-12-29 CCTV-5 首线探不到还排第一）。
+    const okLines = probed.filter((c) => c._v === 'ok');
+    const unknownLines = probed.filter((c) => c._v === 'unknown');
+    const deadLines = probed.filter((c) => c._v === 'dead');
+    const others = [...okLines, ...rest, ...unknownLines];
+    out.push(...others, ...(others.length ? [] : deadLines));
   }
   return out;
 }
