@@ -3448,10 +3448,13 @@ if (!title ||!v.bvid || UGC_JUNK_RE.test(title) || ADULT_BLOCK_RE.test(title + "
 if (chaoSeedB && !isChaojuUgcTitle(title) && !isChaojuConcertTitle(title)) continue;
 const cwY = (keyword.match(/^(19|20)(\d{2})年?春晚$/) || [])[0] ? keyword.slice(0, 4) : "";
 const cwHit = cwY && title.includes(cwY) && /(春晚|春节联欢晚会)/.test(title);
-if (!title.includes(keyword) &&!titlesMatch(title, keyword) &&!cwHit &&!chaoSeedB) continue;
+// 官方账号短剧（2026-12-30《呱呱历险记》）：单集标题不含片名、只有 1-3 分钟，
+// 作者是「片名+官方账号」才认；合集标题含片名且 >=5 分钟也认。成人/解说过滤照旧。
+const officialAuthor = str(v.author).includes(keyword) && /官方/.test(str(v.author));
+if (!title.includes(keyword) &&!titlesMatch(title, keyword) &&!cwHit &&!chaoSeedB &&!officialAuthor) continue;
 const dur = parseDurationSec(v.duration);
-if (cwHit ? dur < 1800 : chaoSeedB ? dur < 600 : (dur < 1200 &&!(titlesMatch(title, keyword) && dur >= 600))) continue;
-eps.push({ name: chaoSeedB ? title : cleanEpName(title.replace(keyword, "").replace(/[《》\[\]]/g, " ").trim(), "正片"),
+if (cwHit ? dur < 1800 : chaoSeedB ? dur < 600 : (dur < 1200 &&!(titlesMatch(title, keyword) && dur >= 600) &&!(officialAuthor && dur >= 60) &&!(title.includes(keyword) && title.includes("合集") && dur >= 300))) continue;
+eps.push({ name: (chaoSeedB || officialAuthor) ? title : cleanEpName(title.replace(keyword, "").replace(/[《》\[\]]/g, " ").trim(), "正片"),
 url: "https://www.bilibili.com/video/" + v.bvid, dur, pic: str(v.pic)});
 if (eps.length >= (chaoSeedB ? 20 : 8)) break;
 }
@@ -3586,12 +3589,40 @@ async function fetchWebPlayLines(env, w) {
     return w.play_url ? { from: w.play_from, url: w.play_url } : null;
   }
 }
+// 白名单种子线（2026-12-30 Lin 报《呱呱历险记》只有 TMDB 资料卡、暂无可播放集）：
+// 这类抖音 AI 短剧上游 MacCMS 源没有，B站官方账号有合集+单集，但单集 1-3 分钟、
+// 合集 8 分 54 秒，都被 B站采集的时长门槛挡掉，且 CF 机房出口搜 B站被风控回空，
+// 服务端采不到。按片名白名单补 B站官方线，播放器设备端直连取流（家里网络，已实证能播）；
+// 只认精确片名、成人硬排除照旧，不裸搜「青蛙」防成人向恶搞混入。
+const CURATED_BILI_LINES = {
+  "呱呱历险记": [
+    ["精彩合集", "BV1JjxQ6CEeS"],
+    ["呱呱救援小队出击", "BV1CDxM6hErh"],
+    ["鬣狗哄睡天团", "BV19tWj6hEiF"],
+    ["鬣狗也获得了一支神笔", "BV1NskvzwENn"],
+    ["神笔耗尽智取鬣狗", "BV13dkZzuE7p"],
+    ["呱呱开拖拉机", "BV1YhCkzPEgr"],
+    ["鬣狗特种部队团灭", "BV1NmCkzWEM1"],
+  ],
+};
+function curatedBiliLine(vod) {
+  const name = str(vod && vod.vod_name).trim();
+  const eps = CURATED_BILI_LINES[name];
+  if (!eps || ADULT_BLOCK_RE.test(name)) return null;
+  return { from: "B站", url: eps.map(([n, bv]) => n + "$https://www.bilibili.com/video/" + bv).join("#") };
+}
 // 把网页源线路合并进详情（已有线路在前，网页线追加；同名线不重复，总数封顶 6）
 async function appendWebPlayLines(env, vod, candidates, ctx, origin) {
   try {
     const seen = new Set(str(vod.vod_play_from).split("$$$").map((x) => x.trim()).filter(Boolean));
     const froms = [...seen], urls = vod.vod_play_url ? str(vod.vod_play_url).split("$$$") : [];
     let added = 0;
+    const curated = curatedBiliLine(vod);
+    if (curated && !seen.has(curated.from)) {
+      seen.add(curated.from); froms.push(curated.from);
+      urls.push(curated.url.split("#").map((c) => c + "?zxys=.mp4").join("#"));
+      added++;
+    }
     const usable = (candidates || []).filter((x) => !isYoutubeWebItem(x) && !isYoukuWebItem(x) && (isMaccmsWebItem(x) || (isPanWebItem(x) && x.play_url) || isPlatformWebItem(x)));
     const tgByKey = new Map();
     for (const w of usable.filter(isPanWebItem)) {
@@ -5071,7 +5102,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v45" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v46" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
