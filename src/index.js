@@ -1693,6 +1693,9 @@ async function queryMergedList(env, sp) {
   const hitCache = mergedListCache.get(cacheKey);
   if (hitCache && Date.now() - hitCache.at < 3600000) return hitCache.value;
   const value = await queryMergedListFresh(env, sp);
+  // 搜不到/少结果不进 1 小时缓存：后台补采完下次搜立刻能看到（2026-12-31 Lin 选加自动补采）
+  const wdMiss = (sp.get("wd") || sp.get("q") || sp.get("keyword") || "").trim();
+  if (wdMiss && ((value.total || 0) < 3 || !(value.list || []).some((v) => titlesMatch(v.vod_name || "", wdMiss)))) return value;
   if (mergedListCache.size > 60) mergedListCache.clear();
   mergedListCache.set(cacheKey, { at: Date.now(), value });
   return value;
@@ -2276,9 +2279,11 @@ async function handleCms(env, url, ctx) {
     let cls = [];
     try { cls = await queryClasses(env); } catch { cls = classesCache.cls || []; }
     const q = await queryMergedList(env, sp);
+    maybeBackfillMiss(env, ctx, wd, page, q);
     return cmsRespond(url, { code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, class: cls, filters: classFilters(cls), list: q.list });
   }
   const q = await queryMergedList(env, sp);
+  maybeBackfillMiss(env, ctx, wd, page, q);
   let cls2 = [];
   try { cls2 = await queryClasses(env); } catch { cls2 = classesCache.cls || []; }
   return cmsRespond(url, { code: 1, msg: "", page: q.page, pagecount: q.pagecount, limit: q.limit, total: q.total, class: cls2, filters: classFilters(cls2), list: q.list });
@@ -2539,12 +2544,14 @@ function matchesKeyword(it, wd) {
   return !!(ym && hay.includes("春节联欢晚会") && extractYear(it.year) === ym[1] + ym[2]);
 }
 const upstreamSearchCache = new Map();
-async function searchUpstream(env, wd) {
+async function searchUpstream(env, wd, opts) {
   if (!wd || ADULT_BLOCK_RE.test(wd)) return;
   // 同词 5 分钟内不重复问上游/重复入库（省 D1 写与上游请求）
-  const lastAt = upstreamSearchCache.get(wd) || 0;
-  if (Date.now() - lastAt < 7200000) return; // D1降读：同词上游现搜30分→2小时
-  upstreamSearchCache.set(wd, Date.now());
+  const deep = !!(opts && opts.deep);
+  const cacheKey = deep ? wd + "#deep" : wd;
+  const lastAt = upstreamSearchCache.get(cacheKey) || 0;
+  if (Date.now() - lastAt < (deep ? 21600000 : 7200000)) return; // 普通2h；搜不到深补采6h一次，省D1/上游
+  upstreamSearchCache.set(cacheKey, Date.now());
   const alias = isChunwanWd(wd) && wd !== "春节联欢晚会" ? "春节联欢晚会" : "";
   if (alias && Date.now() - (upstreamSearchCache.get(alias) || 0) >= 7200000) {
     upstreamSearchCache.set(alias, Date.now());
@@ -2558,12 +2565,12 @@ async function searchUpstream(env, wd) {
     await Promise.allSettled(batch.map(async (source) => {
       // 正剧常不在上游搜索第 1 页（如意搜《狂飙》正剧在第 2 页）：没搜到同名正剧就翻页，最多 3 页；
       // 春晚例外翻 6 页不早停：如意 1983/1984/1985/1990/1994/2008 央视春晚在第 4 页（2026-12-23 实查）
-      const maxPg = isChunwanWd(wd) ? 6 : 3;
+      const maxPg = isChunwanWd(wd) ? 6 : (deep ? 4 : 3); // 深补采只翻到第4页，限量守D1
       for (let pg = 1; pg <= maxPg; pg++) {
         const data = await fetchUpstreamJson(buildUpstreamSearchUrl(source, wd, pg), env, { timeoutMs: 10000, attempts: 1 });
-        const items = extractList(data).map(normalizeItem).filter((x) => x && x.source_vod_id !== "" && x.title && !isAdultItem(x) && matchesKeyword(x, wd)).slice(0, 50);
+        const items = extractList(data).map(normalizeItem).filter((x) => x && x.source_vod_id !== "" && x.title && !isAdultItem(x) && matchesKeyword(x, wd)).slice(0, deep ? 20 : 50);
         if (items.length) await upsertItemsMerged(env, source.id, items);
-        if (!isChunwanWd(wd) && items.some((x) => titlesMatch(x.title, wd))) break;
+        if (!deep && !isChunwanWd(wd) && items.some((x) => titlesMatch(x.title, wd))) break;
         if (pg >= extractPagecount(data)) break;
       }
     }));
@@ -3839,16 +3846,17 @@ async function queueWebTask(env, ctx, sourceId, type, payload) {
 // 按关键词各采一遍，不拖慢搜索返回；同词同源 24 小时内只采一次（查任务表去重，守 D1/CF 额度）；
 // 成人词不采。采到的资料下次搜索/详情自动合并大海报（runWebTask 成功后清列表缓存）。
 const autoCollectCache = new Map();
-async function autoCollectWebOnSearch(env, ctx, keyword) {
+async function autoCollectWebOnSearch(env, ctx, keyword, opts) {
   const kw = str(keyword).trim().slice(0, 100);
   if (kw.length < 2 || ADULT_BLOCK_RE.test(kw)) return;
-  if (Date.now() - (autoCollectCache.get(kw) || 0) < 86400000) return; // 同词 24h 内不重复查库/排任务
+  const miss = !!(opts && opts.miss);
+  if (!miss && Date.now() - (autoCollectCache.get(kw) || 0) < 86400000) return; // 同词 24h 内不重复查库/排任务
   autoCollectCache.set(kw, Date.now());
   if (autoCollectCache.size > 200) autoCollectCache.clear();
   let sources = [];
   try {
     const res = await env.DB.prepare(
-      "SELECT id,site_key FROM web_sources WHERE enabled=1 AND search_url_template <> '' ORDER BY id LIMIT 16"
+      "SELECT id,site_key FROM web_sources WHERE enabled=1 AND search_url_template <> '' ORDER BY CASE WHEN site_key IN ('iqiyi','qq','mgtv','acfun','bilibili','wpzsou','telegram') THEN 0 ELSE 1 END, id LIMIT " + (miss ? 8 : 16)
     ).all();
     sources = res.results || [];
   } catch { return; }
@@ -3861,7 +3869,7 @@ async function autoCollectWebOnSearch(env, ctx, keyword) {
     for (const k of kws) {
       try {
         // 网盘分享死得快：TG/智搜同词 12 小时重采换新分享（2026-12-23 D1降读由6小时放宽），其余源仍 24 小时守额度
-        const win = (src.site_key === 'telegram' || src.site_key === 'wpzsou') ? '-12 hours' : '-24 hours';
+        const win = miss ? '-6 hours' : ((src.site_key === 'telegram' || src.site_key === 'wpzsou') ? '-12 hours' : '-24 hours'); // 搜不到补采：6h内同源同词不重复排，任务表去重守D1
         const payload = JSON.stringify({ keyword: k });
         const recent = await env.DB.prepare(
           "SELECT id FROM collection_tasks WHERE source_id=? AND task_type='search' AND payload=? AND created_at > datetime('now',?) LIMIT 1"
@@ -3871,6 +3879,36 @@ async function autoCollectWebOnSearch(env, ctx, keyword) {
       } catch {}
     }
   }
+}
+
+// 搜不到/少结果自动补采（2026-12-31 Lin 选）：结果<3 或无同名正剧时后台深补——
+// MacCMS 各源翻深页 + 去季/年份变体词再搜 + 网页/平台/网盘源按6h窗口重排；不拖慢本次返回。
+// 限频：同词6h一次（内存+任务表双去重）；成人词不采，入库仍走各源硬排除。
+const missBackfillCache = new Map();
+let missBudget = { hour: 0, hourCount: 0, day: 0, dayCount: 0 }; // 全局限量：每小时4词、每天20词（单isolate近似，任务表6h去重兜底）
+function maybeBackfillMiss(env, ctx, wd, page, q) {
+  const kw = str(wd).trim().slice(0, 100);
+  if (!kw || page !== 1 || kw.length < 2 || ADULT_BLOCK_RE.test(kw)) return;
+  const list = (q && q.list) || [];
+  if ((q && q.total || 0) >= 3 && list.some((v) => titlesMatch(v.vod_name || "", kw))) return;
+  if (Date.now() - (missBackfillCache.get(kw) || 0) < 21600000) return;
+  const nowH = Math.floor(Date.now() / 3600000), nowD = Math.floor(Date.now() / 86400000);
+  if (missBudget.hour !== nowH) missBudget = { ...missBudget, hour: nowH, hourCount: 0 };
+  if (missBudget.day !== nowD) missBudget = { ...missBudget, day: nowD, dayCount: 0 };
+  if (missBudget.hourCount >= 4 || missBudget.dayCount >= 20) return; // 超预算本轮不补，普通搜索照常
+  missBudget.hourCount++; missBudget.dayCount++;
+  missBackfillCache.set(kw, Date.now());
+  if (missBackfillCache.size > 200) missBackfillCache.clear();
+  const run = (async () => {
+    try { await searchUpstream(env, kw, { deep: true }); } catch {}
+    const variant = coreTitle(kw);
+    if (variant && variant !== kw && variant.length >= 2 && !ADULT_BLOCK_RE.test(variant)) {
+      try { await searchUpstream(env, variant, { deep: true }); } catch {}
+    }
+    try { await autoCollectWebOnSearch(env, ctx, kw, { miss: true }); } catch {}
+    invalidateListCaches();
+  })();
+  if (ctx && ctx.waitUntil) ctx.waitUntil(run.catch(() => {}));
 }
 
 // 2026-12-28 Lin 定潮剧慢慢加到 500：每 3 天一批 8 个剧名种子轮转采（爱奇艺+B站），
@@ -5218,7 +5256,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v46" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v47" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;
@@ -5242,7 +5280,7 @@ async function handleRequest(req, env, ctx) {
         const body = await res.text();
         let cacheable = false;
         const ctype = res.headers.get("Content-Type") || "application/json; charset=utf-8";
-        try { const parsed = ctype.includes("xml") ? null : JSON.parse(body); cacheable = cmsCacheable && !res.headers.get("X-Zxys-Degraded") && (ctype.includes("xml") ? body.includes("<rss") : parsed.code === 1); if (cacheable && parsed && !(parsed.list || []).length) ttl = 60; } catch {} // 空结果只缓存 60 秒：上游一时超时别把空搜索钉住半小时
+        try { const parsed = ctype.includes("xml") ? null : JSON.parse(body); cacheable = cmsCacheable && !res.headers.get("X-Zxys-Degraded") && (ctype.includes("xml") ? body.includes("<rss") : parsed.code === 1); const wdTtl = (url.searchParams.get("wd") || "").trim(); if (cacheable && parsed && wdTtl && ((parsed.list || []).length < 3 || !(parsed.list || []).some((v) => titlesMatch(v.vod_name || "", wdTtl)))) ttl = 60; } catch {} // 搜不到/少结果只缓存60秒，补采完下次搜能看到 // 空结果只缓存 60 秒：上游一时超时别把空搜索钉住半小时
         const cacheOut = new Response(body, { status: 200, headers: { "Content-Type": ctype, "Cache-Control": "public, max-age=" + ttl, "X-Robots-Tag": "noindex, nofollow", "Access-Control-Allow-Origin": "*" } });
         const out = new Response(body, { status: 200, headers: { "Content-Type": ctype, "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "Access-Control-Allow-Origin": "*" } });
         if (cacheable) {
