@@ -363,5 +363,31 @@ check("yt master route removed -> 404", ytRouteGone.status === 404, "got " + ytR
 const ytAdminPage = await req("GET", "/admin", { cookie: sessionCookie });
 check("admin page no yt card", ytAdminPage.status === 200 && !ytAdminPage.text.includes('id="ytInput"') && !ytAdminPage.text.includes("加 YouTube 链接"), "got " + ytAdminPage.status);
 
+
+// 音乐音源订阅（2026-12-31）：后台维护链接列表，config 只下发 enabled，字段形状定死
+const musicNoAuth = await req("GET", "/api/admin/music-sources");
+check("music-sources without auth -> 401", musicNoAuth.status === 401, "got " + musicNoAuth.status);
+const musicBad = await req("PUT", "/api/admin/music-sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sources: [{ name: "坏类型", kind: "xx", url: "https://example.com/a.js", enabled: true }] }) });
+check("music-sources bad kind -> 400", musicBad.status === 400, "got " + musicBad.status);
+const musicPut = await req("PUT", "/api/admin/music-sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sources: [
+  { name: "测试洛雪", kind: "lx", url: "https://example.com/lx.js", enabled: true },
+  { name: "测试MF停用", kind: "mf", url: "https://example.com/mf.json", enabled: false },
+] }) });
+check("music-sources put ok 2条", musicPut.status === 200 && (musicPut.data.sources || []).length === 2, JSON.stringify(musicPut.data));
+const musicGet = await req("GET", "/api/admin/music-sources", { auth: "bearer" });
+check("music-sources get real state incl disabled", (musicGet.data.sources || []).length === 2 && musicGet.data.sources[1].enabled === false, JSON.stringify(musicGet.data));
+const cfgMusic = await req("GET", cmsPath("/config.json"));
+check("config music only enabled + shape", Array.isArray(cfgMusic.data.music) && cfgMusic.data.music.length === 1
+  && cfgMusic.data.music[0].name === "测试洛雪" && cfgMusic.data.music[0].kind === "lx"
+  && cfgMusic.data.music[0].url === "https://example.com/lx.js" && cfgMusic.data.music[0].enabled === true
+  && Object.keys(cfgMusic.data.music[0]).sort().join(",") === "enabled,kind,name,url", JSON.stringify(cfgMusic.data.music));
+const cfgNoTk = await req("GET", "/config.json");
+check("config without tk still 401", cfgNoTk.status === 401, "got " + cfgNoTk.status);
+const musicAdminPage = await req("GET", "/admin", { cookie: sessionCookie });
+check("admin page music block", musicAdminPage.status === 200 && musicAdminPage.text.includes('id="musicBox"') && musicAdminPage.text.includes("音乐音源"), "got " + musicAdminPage.status);
+const musicClear = await req("PUT", "/api/admin/music-sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sources: [] }) });
+const cfgMusicEmpty = await req("GET", cmsPath("/config.json"));
+check("config music empty array after clear", musicClear.status === 200 && Array.isArray(cfgMusicEmpty.data.music) && cfgMusicEmpty.data.music.length === 0, JSON.stringify(cfgMusicEmpty.data.music));
+
 console.log("SMOKE_RESULT passed=" + passed + " failed=" + failed);
 process.exit(failed ? 1 : 0);

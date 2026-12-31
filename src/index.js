@@ -8,7 +8,7 @@
 //   POST /api/auth/login            口令登录（限流），成功发 HttpOnly 会话 Cookie
 //   POST /api/auth/logout           退出登录
 //   GET  /                          前台目录（登录后，手机优先）
-//   GET  /admin                     后台（登录后）：概览/源管理/CSV导入/同步/我的订阅/直播预留/设置
+//   GET  /admin                     后台（登录后）：概览/源管理/CSV导入/同步/我的订阅/直播/音乐音源/设置
 //   GET  /health                    健康检查（只回状态，不含数据）
 //   GET  /robots.txt                Disallow: /（配合 noindex 头）
 //   GET  /api.php/provide/vod/?ac=  壳输出（订阅令牌 tk 或网页登录会话二选一）
@@ -871,8 +871,48 @@ function stripYoukuLines(vod) {
   return vod;
 }
 const PLATFORM_PARSE_FLAGS = ['qiyi', 'iqiyi', '爱奇艺', 'qq', '腾讯', 'mgtv', '芒果', 'acfun', 'bilibili', '哔哩'];
+
+// ---------- 音乐音源订阅（2026-12-31 Lin 定）：只存 LX/MF 脚本链接，不存脚本本体 ----------
+// 列表存 D1 settings 一行 JSON（music_sources），config 只输出 enabled 的，
+// 每条 {name,kind:"lx"|"mf",url,enabled:true}；播放器导入订阅时弹窗确认再下载安装。
+function normalizeMusicSources(input, env) {
+  if (!Array.isArray(input)) return { error: "音乐音源列表格式不对" };
+  if (input.length > 50) return { error: "音乐音源最多 50 条" };
+  const out = [], seen = new Set();
+  for (const item of input) {
+    if (!item || typeof item !== "object") return { error: "音乐音源条目格式不对" };
+    const name = str(item.name).trim().slice(0, 80);
+    const kind = str(item.kind).trim().toLowerCase();
+    const url = str(item.url).trim().slice(0, 2000);
+    if (!name) return { error: "音乐音源名称必填" };
+    if (kind !== "lx" && kind !== "mf") return { error: "音乐音源类型只能是 lx（洛雪）或 mf（MusicFree）：" + name };
+    if (!url) return { error: "音乐音源链接必填：" + name };
+    const bad = validateUpstreamUrl(url, env);
+    if (bad) return { error: "音乐音源链接不合法（" + name + "）：" + bad };
+    const key = kind + "\n" + url;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ name, kind, url, enabled: !(item.enabled === false || item.enabled === 0 || item.enabled === "0") });
+  }
+  return { sources: out };
+}
+async function getMusicSources(env) {
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='music_sources'").first();
+    if (!row || !row.value) return [];
+    const parsed = JSON.parse(row.value);
+    const v = normalizeMusicSources(Array.isArray(parsed) ? parsed : (parsed.sources || []), env);
+    return v.sources || [];
+  } catch { return []; }
+}
+async function setMusicSources(env, sources) {
+  await env.DB.prepare(
+    "INSERT INTO settings (key, value, updated_at) VALUES ('music_sources', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')"
+  ).bind(JSON.stringify(sources)).run();
+}
 async function handleConfig(env, req, url) {
   const cfg = await getLiveConfig(env);
+  const music = (await getMusicSources(env)).filter((x) => x.enabled).map((x) => ({ name: x.name, kind: x.kind, url: x.url, enabled: true }));
   const tk = (url.searchParams.get('tk') || url.searchParams.get('token') || '').trim();
   const q = tk ? '?tk=' + encodeURIComponent(tk) : '';
   return json({
@@ -885,6 +925,7 @@ async function handleConfig(env, req, url) {
     // 目前只有 789jiexi 活着（爱奇艺/优酷真实集链接都回播放器页）。以后换线只改这里。
     parses: [{ name: '解析 789jiexi', type: 0, url: 'https://jx.789jiexi.com/?url=', ext: { flag: PLATFORM_PARSE_FLAGS } }],
     flags: PLATFORM_PARSE_FLAGS, rules: [], doh: [], ads: [],
+    music,
   });
 }
 
@@ -3981,6 +4022,17 @@ async function handleAdmin(env, req, url, ctx) {
   if (path === "/api/admin/web-logs" && method === "GET") {
     const q=str(url.searchParams.get('q')).trim().slice(0,100); const limit=clampInt(url.searchParams.get('limit'),20,1,50); const page=clampInt(url.searchParams.get('page'),1,1,10000); const off=(page-1)*limit; const base='SELECT l.id,l.task_id,l.source_id,l.url,l.status,l.title,l.message,l.created_at,COALESCE(s.name,\'未知站\') AS source_name FROM collection_logs l LEFT JOIN web_sources s ON s.id=l.source_id'; const r=q ? await env.DB.prepare(base+' WHERE instr(lower(COALESCE(l.title,"")),lower(?))>0 OR instr(lower(COALESCE(l.message,"")),lower(?))>0 OR instr(lower(COALESCE(s.name,"")),lower(?))>0 ORDER BY l.id DESC LIMIT ? OFFSET ?').bind(q,q,q,limit+1,off).all() : await env.DB.prepare(base+' ORDER BY l.id DESC LIMIT ? OFFSET ?').bind(limit+1,off).all(); const rows=r.results||[]; return json({logs:rows.slice(0,limit),page,has_more:rows.length>limit});
   }
+  if (path === "/api/admin/music-sources" && method === "GET") {
+    return json({ sources: await getMusicSources(env) });
+  }
+  if (path === "/api/admin/music-sources" && (method === "PUT" || method === "POST")) {
+    const b = await readJsonBody(req);
+    const input = Array.isArray(b) ? b : (b.sources !== undefined ? b.sources : b.music);
+    const v = normalizeMusicSources(input, env);
+    if (v.error) return json({ error: v.error }, 400);
+    await setMusicSources(env, v.sources);
+    return json({ ok: true, sources: v.sources });
+  }
   if (path === "/api/admin/live" && method === "GET") {
     const cfg = await getLiveConfig(env);
     return json({ upstream: cfg.upstream, name: cfg.name, note: "只输出凤凰+中央+广东地方频道（iptv-org/范明明米古已合并），成人硬排除；列表缓存6小时。" });
@@ -4577,6 +4629,25 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <p class="ok" id="liveMsg" style="font-size:16px;font-weight:700;margin-top:10px"></p>
 </div>
 
+
+<details class="adv" id="musicBox">
+<summary>音乐音源（洛雪 / MusicFree 脚本链接）</summary>
+<div class="card big">
+<h2>音乐音源</h2>
+<p>这里只存脚本<b>链接</b>，不存脚本本体。启用的会进订阅地址的 music 段，播放器导入订阅时弹窗确认后自动下载安装；停用的不下发。链接泄露等于脚本链接泄露，订阅地址别外发。</p>
+<div id="musicList"><p>读取中…</p></div>
+<h3 style="margin:18px 0 4px;font-size:17px" id="musicFormTitle">添加音源</h3>
+<div class="row"><input id="musicName" placeholder="名称，如：洛雪音源1" style="flex:1;min-width:160px"></div>
+<div class="row"><select id="musicKind" style="flex:1;min-width:160px"><option value="lx">洛雪 LX</option><option value="mf">MusicFree MF</option></select></div>
+<div class="row"><input id="musicUrl" placeholder="脚本链接，如 https://example.com/source.js" style="flex:1;min-width:220px"></div>
+<label class="chk"><input id="musicEnabled" type="checkbox" checked><span>启用（进订阅，播放器导入时弹窗确认安装）</span></label>
+<div style="height:8px"></div>
+<button class="btn pri big" id="musicAdd" type="button">添加并保存</button>
+<button class="btn big" id="musicCancelEdit" type="button" style="display:none;margin-top:8px">取消编辑</button>
+<p class="ok" id="musicMsg" style="font-size:16px;font-weight:700;margin-top:10px"></p>
+</div>
+</details>
+
 <details class="adv" id="advancedBox">
 <summary>高级设置（源管理 / 批量导入 / 日志 / 改口令）</summary>
 
@@ -4992,6 +5063,50 @@ document.getElementById('saveTpl').addEventListener('click',function(){
   .catch(function(e){ showErr('保存失败：'+e.message); });
 });
 document.getElementById('reloadWeb').addEventListener('click',function(){loadWebSources();loadWebItems();loadWebTasks();});
+
+var musicSources=[]; var musicEditIdx=-1;
+function musicMsg(t,ok){ var el=document.getElementById('musicMsg'); el.textContent=t||''; el.style.color=ok?'':'#b02a3f'; if(t) showToast(t,!!ok); }
+function renderMusicSources(){
+  var box=document.getElementById('musicList'); box.innerHTML='';
+  if(!musicSources.length){ var p=document.createElement('p'); p.textContent='还没有音乐音源，在下面添加。'; box.appendChild(p); return; }
+  musicSources.forEach(function(src,idx){
+    var card=document.createElement('div'); card.className='src';
+    var head=document.createElement('div');
+    var nm=document.createElement('span'); nm.className='nm'; nm.textContent=src.name; head.appendChild(nm);
+    var kd=document.createElement('span'); kd.className='kind'; kd.textContent=src.kind==='mf'?'MusicFree':'洛雪 LX'; head.appendChild(kd);
+    var pill=document.createElement('span'); pill.className='pill'+(src.enabled?'':' off'); pill.style.marginLeft='8px'; pill.textContent=src.enabled?'启用中':'已停用'; head.appendChild(pill);
+    card.appendChild(head);
+    var u=document.createElement('div'); u.className='url'; u.textContent=src.url; card.appendChild(u);
+    var row=document.createElement('div'); row.className='row';
+    function mkBtn(label,cls,fn){ var b=document.createElement('button'); b.type='button'; b.className='btn '+cls; b.textContent=label; b.onclick=function(){ fn(b); }; row.appendChild(b); return b; }
+    mkBtn(src.enabled?'停用':'启用','',function(b){ var next=musicSources.map(function(x,i){ return i===idx?{name:x.name,kind:x.kind,url:x.url,enabled:!x.enabled}:x; }); saveMusicSources(next,src.name+(src.enabled?' 已停用':' 已启用'),b); });
+    mkBtn('编辑','',function(){ musicEditIdx=idx; document.getElementById('musicName').value=src.name; document.getElementById('musicKind').value=src.kind; document.getElementById('musicUrl').value=src.url; document.getElementById('musicEnabled').checked=!!src.enabled; document.getElementById('musicFormTitle').textContent='编辑音源：'+src.name; document.getElementById('musicAdd').textContent='保存修改'; document.getElementById('musicCancelEdit').style.display=''; refreshFormStates(); document.getElementById('musicName').focus(); });
+    mkBtn('删除','del',function(b){ if(!confirm('确定删除音乐音源「'+src.name+'」？')) return; var next=musicSources.filter(function(x,i){ return i!==idx; }); if(musicEditIdx===idx) resetMusicForm(); saveMusicSources(next,'已删除：'+src.name,b); });
+    card.appendChild(row); box.appendChild(card);
+  });
+}
+function resetMusicForm(){ musicEditIdx=-1; document.getElementById('musicName').value=''; document.getElementById('musicKind').value='lx'; document.getElementById('musicUrl').value=''; document.getElementById('musicEnabled').checked=true; document.getElementById('musicFormTitle').textContent='添加音源'; document.getElementById('musicAdd').textContent='添加并保存'; document.getElementById('musicCancelEdit').style.display='none'; refreshFormStates(); }
+function saveMusicSources(next,okText,btn){
+  if(btn) btn.disabled=true;
+  return api('/api/admin/music-sources',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({sources:next})}).then(function(d){
+    musicSources=d.sources||[]; renderMusicSources(); musicMsg(okText||'已保存',true); return true;
+  }).catch(function(e){ musicMsg('保存失败：'+e.message,false); loadMusicSources(); return false; }).then(function(ok){ if(btn) btn.disabled=false; return ok; });
+}
+function loadMusicSources(){
+  return api('/api/admin/music-sources').then(function(d){ musicSources=d.sources||[]; renderMusicSources(); })
+  .catch(function(e){ document.getElementById('musicList').innerHTML=''; var p=document.createElement('p'); p.textContent='音乐音源读取失败：'+e.message+'（刷新页面重试）'; document.getElementById('musicList').appendChild(p); });
+}
+document.getElementById('musicAdd').addEventListener('click',function(){
+  var item={name:document.getElementById('musicName').value.trim(),kind:document.getElementById('musicKind').value,url:document.getElementById('musicUrl').value.trim(),enabled:document.getElementById('musicEnabled').checked};
+  if(!item.name||!item.url){ musicMsg('名称和脚本链接都要填',false); return; }
+  var next=musicSources.slice();
+  if(musicEditIdx>=0) next[musicEditIdx]=item; else next.push(item);
+  var wasEdit=musicEditIdx>=0;
+  saveMusicSources(next,(wasEdit?'已保存修改：':'已添加：')+item.name,this).then(function(ok){ if(ok) resetMusicForm(); });
+});
+document.getElementById('musicCancelEdit').addEventListener('click',resetMusicForm);
+loadMusicSources();
+
 function refreshFormStates(){
   function v(id){ var e=document.getElementById(id); return e?e.value.trim():''; }
   function dis(id,off){ var e=document.getElementById(id); if(e) e.disabled=!!off; }
@@ -5003,6 +5118,7 @@ function refreshFormStates(){
   dis('liveSave', !v('liveUpstream'));
   dis('saveSrc', !(v('name')&&v('api_url')&&document.getElementById('rightsConfirm').checked));
   dis('saveTpl', !v('tplSource'));
+  dis('musicAdd', !(v('musicName')&&v('musicUrl')));
 }
 document.addEventListener('input',refreshFormStates);
 document.addEventListener('change',refreshFormStates);
