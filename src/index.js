@@ -1004,6 +1004,16 @@ function normalizePic(u) {
   if (/iqiyipic\.com/i.test(s)) return s.replace(/\.(avif|webp)(?=\?|$)/i, ".jpg");
   return s;
 }
+// 年份上限（2027-01-01 Lin 报影视页出 2028）：上游会把已完结旧剧误标未来年
+// （电影天堂 4 条 vod_year=2028、更新时间却在 2025/2026）。年份只认到当前年（北京），
+// 未来年按更新时间年份归类、没有可用更新时间就留空；条目本身保留能播，不删。
+function currentYear() { return new Date(Date.now() + 8 * 3600 * 1000).getUTCFullYear(); }
+function sanitizeYear(year, fallbackTime) {
+  const y = extractYear(year), cur = currentYear();
+  if (y && parseInt(y, 10) <= cur) return y;
+  const f = extractYear(fallbackTime);
+  return f && parseInt(f, 10) <= cur ? f : "";
+}
 function toVod(row, detail) {
   const out = {
     vod_id: compositeId(row),
@@ -1013,7 +1023,7 @@ function toVod(row, detail) {
     type_name: effectiveCategory(row),
     vod_pic: normalizePic(row.pic),
     vod_remarks: row.remarks || "",
-    vod_year: row.year || "",
+    vod_year: sanitizeYear(row.year, row.source_time),
     vod_area: row.area || "",
     vod_lang: row.lang || "",
     vod_time: row.source_time || "",
@@ -1137,7 +1147,7 @@ const RANK_ORDER_SQL = "(COALESCE(check_status,'')='dead' OR " + UNUSABLE_SQL + 
 const YEAR_SQL = "(CASE WHEN substr(trim(year),1,2) IN ('19','20') AND substr(trim(year),3,2) GLOB '[0-9][0-9]' THEN CAST(substr(trim(year),1,4) AS INTEGER) ELSE 0 END)";
 // 年份筛选选项（壳认的 filters 格式：class[].filters + 顶层 filters[type_id]，选中后 type1 壳以 f={"year":"2025"} 回传）
 function yearFilter() {
-  const maxY = new Date().getUTCFullYear() + 1;
+  const maxY = currentYear();
   const value = [{ n: "全部", v: "" }];
   for (let y = maxY; y >= 2010; y--) value.push({ n: String(y), v: String(y) });
   return { key: "year", name: "年份", init: "", value };
@@ -1220,7 +1230,7 @@ function mergeWebIntoRow(row, w) {
   if (w.description && str(w.description).length > str(out.content).length) out.content = w.description;
   if (w.actors && str(w.actors).length > str(out.actor).length) out.actor = w.actors;
   if (w.director && str(w.director).length > str(out.director).length) out.director = w.director;
-  if (!out.year && extractYear(w.year)) out.year = extractYear(w.year);
+  if (!sanitizeYear(out.year, out.source_time) && sanitizeYear(w.year)) out.year = sanitizeYear(w.year);
   const rating = str(w.rating).trim();
   if (rating && !str(out.remarks).includes("评分")) {
     out.remarks = out.remarks ? out.remarks + " · 评分" + rating : "评分" + rating;
@@ -1237,7 +1247,7 @@ function toWebVod(w, detail) {
     type_name: isChaojuWebItem(w) ? "潮剧" : (w.media_type || "网页资料"),
     vod_pic: normalizePic(w.image_url),
     vod_remarks: rating ? "评分" + rating : "",
-    vod_year: extractYear(w.year),
+    vod_year: sanitizeYear(w.year),
     vod_area: "",
     vod_lang: "",
     vod_time: w.collected_at || w.updated_at || "",
@@ -1494,7 +1504,7 @@ let listCountsDirty = false;
 let pendingCountsDelta = null;
 function countsDeltaAdd(catName, yearText, title, typeName, sign) {
   if (!pendingCountsDelta) pendingCountsDelta = { cat: {}, year: {}, catYear: {}, home: 0, chaoItems: 0 };
-  const d = pendingCountsDelta, y = extractYear(yearText) ? parseInt(extractYear(yearText), 10) : 0;
+  const d = pendingCountsDelta, yRaw = extractYear(yearText) ? parseInt(extractYear(yearText), 10) : 0, y = yRaw > currentYear() ? 0 : yRaw;
   if (catName && catName !== HIDDEN_CATEGORY) { d.cat[catName] = (d.cat[catName] || 0) + sign; d.home += sign; }
   if (y > 0 && catName !== HIDDEN_CATEGORY) d.year[y] = (d.year[y] || 0) + sign;
   if (catName) d.catYear[catName + "|" + y] = (d.catYear[catName + "|" + y] || 0) + sign;
@@ -1596,7 +1606,7 @@ function buildWhere(sp, excludeIds, playableOnly, useGrams) {
   };
   if (t) {
     const classYear = yearFromClassId(t) || (/^(19|20)\d{2}年?$/.test(t) ? parseInt(t, 10) : 0);
-    if (classYear) { conds.push(YEAR_SQL + " = ?"); binds.push(classYear); }
+    if (classYear) { if (classYear > currentYear()) conds.push("1 = 0"); else { conds.push(YEAR_SQL + " = ?"); binds.push(classYear); } }
     else if (CATEGORY_ORDER.includes(t) || t === HIDDEN_CATEGORY) pushCategory(t);
     else if (categoryById(t) && /^\d+$/.test(t)) pushCategory(categoryById(t));
     else { conds.push("(type_id = ? OR type_name = ?)"); binds.push(t, t); }
@@ -1606,7 +1616,7 @@ function buildWhere(sp, excludeIds, playableOnly, useGrams) {
     else if (categoryById(catParam) && /^\d+$/.test(catParam)) pushCategory(categoryById(catParam));
   }
   const year = yearParam(sp);
-  if (year) { conds.push(YEAR_SQL + " = ?"); binds.push(parseInt(year, 10)); }
+  if (year) { if (parseInt(year, 10) > currentYear()) conds.push("1 = 0"); else { conds.push(YEAR_SQL + " = ?"); binds.push(parseInt(year, 10)); } }
   const area = (sp.get("area") || "").trim();
   if (area) { conds.push("area = ?"); binds.push(area); }
   const lang = (sp.get("lang") || "").trim();
@@ -1654,7 +1664,8 @@ async function queryList(env, sp, opts = {}) {
       else if (tP && categoryById(tP) && /^\d+$/.test(tP)) catName = categoryById(tP);
       if (catP && CATEGORY_ORDER.includes(catP)) catName = catP;
       else if (catP && categoryById(catP) && /^\d+$/.test(catP)) catName = categoryById(catP);
-      if (map && catName === "潮剧" && !yearN) total = (map.chaoItems || 0) + (map.chaoCards || 0);
+      if (yearN > currentYear()) total = 0;
+      else if (map && catName === "潮剧" && !yearN) total = (map.chaoItems || 0) + (map.chaoCards || 0);
       else if (map && catName && yearN) total = map.catYear[catName + "|" + yearN] || 0;
       else if (map && catName) total = map.cat[catName] || 0;
       else if (map && yearN) total = map.year[yearN] || 0;
@@ -1722,7 +1733,7 @@ async function queryMergedListFresh(env, sp) {
       const tParam = (sp.get("t") || sp.get("type") || sp.get("cat") || sp.get("category") || "").trim();
       const isChaojuCat = !wd && (tParam === "潮剧" || tParam === String(CATEGORY_IDS["潮剧"]));
       let cards = isChaojuCat ? await queryChaojuWebCards(env, 600) : [];
-      if (cards.length && yearFilter) cards = cards.filter((w) => extractYear(w.year) === yearFilter);
+      if (cards.length && yearFilter) cards = cards.filter((w) => sanitizeYear(w.year) === yearFilter);
       const q = await queryList(env, sp, {
         playableOnly: !wd,
         ...(isChaojuCat ? { limit: 600, offset: 0 } : {}),
@@ -1742,7 +1753,7 @@ async function queryMergedListFresh(env, sp) {
       return { page, pagecount: limit ? Math.ceil(total2 / limit) : q.pagecount, limit, total: total2, list: wd ? sortSearchVods(dedupeSearchVods(vods), wd) : dedupeSearchVods(vods) };
     }
     let cands = await queryWebCandidates(env, wd, limit + 10);
-    if (yearFilter) cands = cands.filter((w) => extractYear(w.year) === yearFilter);
+    if (yearFilter) cands = cands.filter((w) => sanitizeYear(w.year) === yearFilter);
     const chunwanYear = (wd.match(/^(19|20)(\d{2})年?春晚$/) || [])[0] ? wd.slice(0, 4) : "";
     if (chunwanYear) {
       cands = cands.filter((w) => extractYear(w.year) === chunwanYear || str(w.title).includes(chunwanYear) || /历年春晚合集/.test(str(w.title)));
@@ -1820,7 +1831,7 @@ async function queryClasses(env) {
   if (map.chaoCards) counts.set("潮剧", (counts.get("潮剧") || 0) + map.chaoCards);
   const cls = CATEGORY_ORDER.filter((c) => counts.get(c) > 0 || c === "潮剧")
     .map((c) => ({ type_id: categoryId(c), type_name: c, type_pid: 0, type_count: counts.get(c) || 0, filters: [yearFilter()] }));
-  const maxY = new Date().getUTCFullYear() + 1;
+  const maxY = currentYear();
   for (let y = maxY; y >= maxY - 9; y--) {
     if ((map.year || {})[y] > 0) cls.push({ type_id: YEAR_CLASS_BASE + y, type_name: String(y), type_pid: 0, type_count: map.year[y], filters: [] });
   }
@@ -2390,6 +2401,7 @@ function normalizeItem(raw) {
   const typeIdRaw = pick(raw, ["type_id", "typeId", "tid", "class_id"]);
   const typeId = typeIdRaw === "" ? typeName : str(typeIdRaw);
   const pic = str(pick(raw, ["vod_pic", "vod_pic_thumb", "vod_pic_original", "vod_pic_slide", "pic", "poster", "cover", "image"]));
+  const sourceTime = str(pick(raw, ["vod_time", "update_time", "time", "updated_at"]));
   return {
     source_vod_id: String(sid),
     title: str(pick(raw, ["vod_name", "name", "title"])),
@@ -2397,7 +2409,7 @@ function normalizeItem(raw) {
     type_id: typeId,
     type_name: typeName || typeId,
     category: categoryOf(typeName || typeId, str(pick(raw, ["vod_name", "name", "title"]))),
-    year: str(pick(raw, ["vod_year", "year"])),
+    year: sanitizeYear(pick(raw, ["vod_year", "year"]), sourceTime),
     area: str(pick(raw, ["vod_area", "area"])),
     lang: str(pick(raw, ["vod_lang", "lang", "language"])),
     pic,
@@ -2409,7 +2421,7 @@ function normalizeItem(raw) {
     play_url: str(pick(raw, ["vod_play_url", "play_url"])),
     down_from: str(pick(raw, ["vod_down_from", "down_from"])),
     down_url: str(pick(raw, ["vod_down_url", "down_url"])),
-    source_time: str(pick(raw, ["vod_time", "update_time", "time", "updated_at"])),
+    source_time: sourceTime,
     raw_json: JSON.stringify(raw).slice(0, 4000),
   };
 }
@@ -2762,7 +2774,7 @@ async function syncSource(env, source, pagesWanted, opts) {
     };
     if (opts && opts.freshYears) {
       // 每轮先拉第 1 页最新（上游按更新时间排），再按年份历年各拉最新一页补齐（2026-12-26 Lin 定，别漏年），
-      // 最后才翻游标老库页（下方循环）。年份范围与分类行一致：明年往前 10 年。
+      // 最后才翻游标老库页（下方循环）。年份范围与分类行一致：当前年往前 10 年（未来年不采）。
       let plainTotal = 0;
       try {
         const first = await fetchUpstreamJson(buildUpstreamUrl(source, 1), env);
@@ -2773,7 +2785,7 @@ async function syncSource(env, source, pagesWanted, opts) {
         if (!errorMsg) errorMsg = ("第1页最新拉取失败：" + (e && e.message ? e.message : String(e))).slice(0, 500);
       }
       let yearIgnored = false; // 探测到 year 参数被忽略后，本轮剩余年份改 wd 兜底
-      const maxY = new Date().getUTCFullYear() + 1;
+      const maxY = currentYear();
       for (let y = maxY; y >= maxY - 9; y--) {
         await sleep(200);
         try {
@@ -3172,11 +3184,11 @@ async function collectWpzsouSearch(env, source, keyword, taskId) {
     const title = cleanPanTitle(it.title);
     if (!title || !norm(title).includes(norm(keyword))) continue;
     const key = panTitleKey(it.title) || title;
-    if (!groups.has(key)) groups.set(key, { title, year: extractYear(it.title), byProvider: { aliyun: [], quark: [], baidu: [] }, best: 0 });
+    if (!groups.has(key)) groups.set(key, { title, year: sanitizeYear(extractYear(it.title)), byProvider: { aliyun: [], quark: [], baidu: [] }, best: 0 });
     const g = groups.get(key);
     g.byProvider[it.provider].push(it);
     g.best = Math.max(g.best, score(it));
-    if (!g.year) g.year = extractYear(it.title);
+    if (!g.year) g.year = sanitizeYear(extractYear(it.title));
   }
   const ordered = [...groups.values()].sort((a, b) => b.best - a.best).slice(0, 4);
   const results = [];
@@ -3312,7 +3324,7 @@ const eps = item.eps.filter((e) => e && /^https:\/\//i.test(e.url)).slice(0, 300
 if (!eps.length) return null;
 const meta = { title: item.title.slice(0, 200), description: str(item.description).slice(0, 5000),
 image_url: str(item.image_url).replace(/^http:/i, "https:"), site_name: source.name,
-media_type: str(item.media_type), year: extractYear(item.year), director: str(item.director).slice(0, 300),
+media_type: str(item.media_type), year: sanitizeYear(item.year), director: str(item.director).slice(0, 300),
 actors: str(item.actors).slice(0, 500), duration: "", rating: str(item.rating).slice(0, 20), raw: { platform: source.site_key}};
 await saveWebItem(env, source.id, item.canonical, meta);
 const from = PLATFORM_DEFS[source.site_key]? PLATFORM_DEFS[source.site_key].name: source.name;
@@ -3455,7 +3467,7 @@ if (!eps.length) continue;
 const r = await savePlatformItem(env, source, { title, eps, canonical: eps[0].url,
 image_url: str(cd.sourceImg), description: meshHit? meshHit.description: "",
 media_type: chaoSeed && chaoEvidence ? "潮剧" : (str(cd.feature).split("·")[1]? str(cd.feature).split("·")[1].trim(): ""),
-year: extractYear(cd.feature), director: str(cd.director).replace(/^导演：/, "").trim(),
+year: sanitizeYear(cd.feature), director: str(cd.director).replace(/^导演：/, "").trim(),
 actors: str(cd.notice).replace(/^演员：/, "").trim(),
 rating: cd.posterDTO && cd.posterDTO.reputation? cd.posterDTO.reputation: ""}, taskId);
 if (r) { results.push(r); saved++;}
@@ -3725,7 +3737,7 @@ async function appendWebPlayLines(env, vod, candidates, ctx, origin) {
 async function saveWebItem(env, sourceId, url, meta) {
   await env.DB.prepare(`INSERT INTO web_items (source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,raw_json,collected_at,updated_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now')) ON CONFLICT(source_id,canonical_url) DO UPDATE SET title=excluded.title,description=excluded.description,image_url=excluded.image_url,site_name=excluded.site_name,media_type=excluded.media_type,year=excluded.year,director=excluded.director,actors=excluded.actors,duration=excluded.duration,rating=excluded.rating,raw_json=excluded.raw_json,matched_source_id=NULL,matched_vod_id='',matched_at=NULL,collected_at=datetime('now'),updated_at=datetime('now') WHERE web_items.title IS NOT excluded.title OR web_items.description IS NOT excluded.description OR web_items.image_url IS NOT excluded.image_url OR web_items.year IS NOT excluded.year OR web_items.director IS NOT excluded.director OR web_items.actors IS NOT excluded.actors OR web_items.rating IS NOT excluded.rating`)
-    .bind(sourceId, url, meta.title, meta.description, meta.image_url, meta.site_name, meta.media_type, String(meta.year || '').slice(0, 30), meta.director, meta.actors, String(meta.duration || '').slice(0, 80), String(meta.rating || '').slice(0, 40), JSON.stringify(meta.raw || {}).slice(0, 12000)).run();
+    .bind(sourceId, url, meta.title, meta.description, meta.image_url, meta.site_name, meta.media_type, sanitizeYear(meta.year), meta.director, meta.actors, String(meta.duration || '').slice(0, 80), String(meta.rating || '').slice(0, 40), JSON.stringify(meta.raw || {}).slice(0, 12000)).run();
 }
 async function collectOneWebUrl(env, source, url, taskId, keyword) {
   const u = new URL(url); const base = new URL(source.base_url);
@@ -5256,7 +5268,7 @@ async function handleRequest(req, env, ctx) {
     // D1 省读：CMS 响应走 Cache API（列表5分钟/详情10分钟/搜索2分钟），跨 isolate 共享；
     // 2026-12-18 D1 当日读额度被 LIKE 全表扫打满，缓存是硬需求不是优化。
     const cmsParams = [...url.searchParams.entries()].filter(([k]) => k !== "tk" && k !== "token").sort();
-    const cmsCacheKey = new Request(url.origin + "/cms-cache-v47" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
+    const cmsCacheKey = new Request(url.origin + "/cms-cache-v49" + path + "?" + cmsParams.map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"));
     const cmsCacheable = true; // D1 止血：搜索也走 Cache API 30 分钟，列表 6 小时、详情 2 小时
     try {
       const hit = cmsCacheable ? await caches.default.match(cmsCacheKey) : null;

@@ -123,6 +123,11 @@ const byYear = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&year
 check("filter year=2026 total=10 (含搜索透传的 variant:104)", byYear.data.total === 10, JSON.stringify(byYear.data.total));
 const cls = await req("GET", cmsPath("/api.php/provide/vod/?ac=list"));
 check("ac=list class+list type_pid=0 电影>电视剧>潮剧 无纪录片", Array.isArray(cls.data.class) && cls.data.class.length >= 3 && cls.data.class.every((c) => c.type_pid === 0) && Array.isArray(cls.data.list) && cls.data.class[0].type_name === "电影" && cls.data.class[1].type_name === "电视剧" && cls.data.class.some((c) => c.type_id === 11 && c.type_name === "潮剧") && !cls.data.class.some((c) => c.type_name === "纪录片"), JSON.stringify((cls.data.class || []).map((c) => c.type_id + ":" + c.type_name)));
+// 年份上限（2027-01-01 Lin 报 2028）：分类行/filters 不出未来年，未来年筛选为空
+const curYearBj = new Date(Date.now() + 8 * 3600 * 1000).getUTCFullYear();
+check("class no future year", !(cls.data.class || []).some((c) => /^20\d\d$/.test(c.type_name) && parseInt(c.type_name, 10) > curYearBj), JSON.stringify((cls.data.class || []).map((c) => c.type_name)));
+const futureYear = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&t=" + (10000 + curYearBj + 1)));
+check("future year class empty", futureYear.data.total === 0 && (futureYear.data.list || []).length === 0, JSON.stringify(futureYear.data).slice(0, 200));
 const notFound = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=999999"));
 check("detail not found code=0", notFound.data.code === 0 && Array.isArray(notFound.data.list) && notFound.data.list.length === 0, JSON.stringify(notFound.data));
 
