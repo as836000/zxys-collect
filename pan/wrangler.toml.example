@@ -1,0 +1,19 @@
+# zxys-pan —— 自建网盘解析 Worker（阿里云盘/夸克分享解析）的 wrangler 配置样例。
+# 用法：复制成 pan/wrangler.toml，把 KV 的 id 换成你自己建的，然后在 pan/ 目录里部署（步骤见 README「网盘解析 Worker」）。
+# 不要在这里写 PAN_SIGN_KEY，它只放 secret。
+name = "zxys-pan"
+main = "index.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+# 网盘凭证（扫码绑定后的 token/cookie）与转存记录都存这个 KV，绑定名固定 PAN_KV
+[[kv_namespaces]]
+binding = "PAN_KV"
+id = "00000000000000000000000000000000"
+
+# 夸克转存清理：每天一次清掉 24 小时前转存的文件，控制网盘占用（代码里的 scheduled）
+[triggers]
+crons = ["17 19 * * *"]
+
+# secret（用 npx wrangler secret put PAN_SIGN_KEY 设置，不进仓库）：
+#   PAN_SIGN_KEY  播放/列表/后台链接的 HMAC 签名密钥，必须和采集站 Worker 的 PAN_SIGN_KEY 完全一致
