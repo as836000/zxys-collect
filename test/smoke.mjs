@@ -38,7 +38,7 @@ const badLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type
 check("login wrong -> 401", badLogin.status === 401, "got " + badLogin.status);
 const goodLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: TOKEN }) });
 const setCookies = typeof goodLogin.headers.getSetCookie === "function" ? goodLogin.headers.getSetCookie() : [goodLogin.headers.get("set-cookie") || ""];
-const sessionCookie = (setCookies.find((c) => c.startsWith("zxys_session=")) || "").split(";")[0];
+let sessionCookie = (setCookies.find((c) => c.startsWith("zxys_session=")) || "").split(";")[0];
 check("login ok -> HttpOnly session cookie", goodLogin.status === 200 && sessionCookie.startsWith("zxys_session=") && setCookies.join(" ").includes("HttpOnly"), "got " + goodLogin.status);
 
 // 管理鉴权：无凭据 401，Bearer 与 Cookie 均可
@@ -209,8 +209,13 @@ const pwMismatch = await req("POST", "/api/admin/password", { cookie: sessionCoo
 check("password mismatch -> 400", pwMismatch.status === 400, "got " + pwMismatch.status);
 const pwChange = await req("POST", "/api/admin/password", { cookie: sessionCookie, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ new_password: "new-pass-123", confirm_password: "new-pass-123" }) });
 check("password change ok", pwChange.status === 200 && pwChange.data.ok === true, JSON.stringify(pwChange.data));
-const statsAfterPw = await req("GET", "/api/admin/stats", { cookie: sessionCookie });
-check("session kept after password change", statsAfterPw.status === 200, "got " + statsAfterPw.status);
+// 2027-01 安全修：改口令后旧会话失效；改口令的这个浏览器拿到新会话 Cookie，本人不用重登
+const pwChangeCookies = typeof pwChange.headers.getSetCookie === "function" ? pwChange.headers.getSetCookie() : [pwChange.headers.get("set-cookie") || ""];
+const renewedCookie = (pwChangeCookies.find((c) => c.startsWith("zxys_session=")) || "").split(";")[0];
+const oldSessionAfterPw = await req("GET", "/api/admin/stats", { cookie: sessionCookie });
+check("old session invalid after password change", oldSessionAfterPw.status === 401, "got " + oldSessionAfterPw.status);
+const statsAfterPw = await req("GET", "/api/admin/stats", { cookie: renewedCookie });
+check("session kept after password change (renewed cookie)", renewedCookie.startsWith("zxys_session=") && statsAfterPw.status === 200, "got " + statsAfterPw.status);
 const bearerAfterPw = await req("GET", "/api/admin/stats", { auth: "bearer" });
 check("Bearer ADMIN_TOKEN still ok after password change", bearerAfterPw.status === 200, "got " + bearerAfterPw.status);
 const oldPwLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: TOKEN }) });
@@ -220,6 +225,11 @@ check("new password login ok", newPwLogin.status === 200, "got " + newPwLogin.st
 // 恢复成初始口令，保证冒烟可重复跑
 const pwRestore = await req("POST", "/api/admin/password", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ new_password: TOKEN, confirm_password: TOKEN }) });
 check("password restore ok", pwRestore.status === 200, "got " + pwRestore.status);
+// 恢复口令后会话又轮换一次：重新登录拿新 Cookie 给后面的页面检查用
+const reLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: TOKEN }) });
+const reCookies = typeof reLogin.headers.getSetCookie === "function" ? reLogin.headers.getSetCookie() : [reLogin.headers.get("set-cookie") || ""];
+sessionCookie = (reCookies.find((c) => c.startsWith("zxys_session=")) || "").split(";")[0];
+check("re-login after password restore ok", reLogin.status === 200 && sessionCookie.startsWith("zxys_session="), "got " + reLogin.status);
 
 // 2.0 网页采集：建源/模板校验/批量导入/成人页过滤/关键词搜索/删除清理
 const webBadTpl = await req("POST", "/api/admin/web-sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "x", base_url: "http://127.0.0.1:8788", search_url_template: "http://127.0.0.1:8788/web/search", rights_confirmed: true }) });

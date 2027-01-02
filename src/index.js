@@ -163,9 +163,22 @@ function parseCookies(req) {
 }
 
 // ---------- 会话（HttpOnly Cookie，HMAC 签名，口令本身不进浏览器）----------
+// 签名密钥 = ADMIN_TOKEN + ":" + 当前管理口令哈希（2027-01 安全修）：改口令后旧会话签名对不上即失效。
+// 口令哈希 isolate 缓存 60 秒（本 isolate 改口令立即生效，其它 isolate 最多 60 秒）；只有带会话 Cookie 的请求才会读，1 行/分钟/isolate。
+let pwHashCache = { at: 0, value: null };
+async function currentPasswordHash(env) {
+  if (pwHashCache.value !== null && Date.now() - pwHashCache.at < 60000) return pwHashCache.value;
+  const rec = await getAdminPasswordRecord(env);
+  const v = rec && rec.value ? String(rec.value) : "";
+  pwHashCache = { at: Date.now(), value: v };
+  return v;
+}
+async function sessionKey(env) {
+  return String(env.ADMIN_TOKEN) + ":" + (await currentPasswordHash(env));
+}
 async function makeSessionCookie(env) {
   const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
-  const sig = await hmacHex(env.ADMIN_TOKEN, String(exp));
+  const sig = await hmacHex(await sessionKey(env), String(exp));
   return "zxys_session=" + exp + "." + sig + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + SESSION_TTL_SECONDS + "; Secure";
 }
 async function hasValidSession(env, req) {
@@ -175,7 +188,7 @@ async function hasValidSession(env, req) {
   if (dot <= 0) return false;
   const exp = raw.slice(0, dot), sig = raw.slice(dot + 1);
   if (!/^\d+$/.test(exp) || parseInt(exp, 10) < Math.floor(Date.now() / 1000)) return false;
-  const expect = await hmacHex(env.ADMIN_TOKEN, exp);
+  const expect = await hmacHex(await sessionKey(env), exp);
   return timingSafeEqual(sig, expect);
 }
 function bearerOk(env, req) {
@@ -204,7 +217,10 @@ async function loginRateLimited(env, ip) {
   } catch { return false; }
 }
 async function loginRecordFail(env, ip) {
-  try { await env.DB.prepare("INSERT INTO login_attempts (ip, ts) VALUES (?, ?)").bind(ip, Math.floor(Date.now() / 1000)).run(); } catch {}
+  const now = Math.floor(Date.now() / 1000);
+  try { await env.DB.prepare("INSERT INTO login_attempts (ip, ts) VALUES (?, ?)").bind(ip, now).run(); } catch {}
+  // 顺手清 1 天前的失败记录，表不无限长（只在登录失败时跑，表很小，代价可忽略）
+  try { await env.DB.prepare("DELETE FROM login_attempts WHERE ts < ?").bind(now - 86400).run(); } catch {}
 }
 async function loginClearFails(env, ip) {
   try { await env.DB.prepare("DELETE FROM login_attempts WHERE ip=?").bind(ip).run(); } catch {}
@@ -223,18 +239,74 @@ async function setSubHash(env, hash) {
     "INSERT INTO settings (key, value, updated_at) VALUES ('sub_token_hash', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')"
   ).bind(hash).run();
 }
-async function getSubPlain(env) {
+// 明文令牌加密落库（2027-01 安全修）：AES-GCM，密钥由 ADMIN_TOKEN 派生，D1 里只见 enc1:… 密文。
+// 旧版明文行读到时透明改存密文；ADMIN_TOKEN 换了解不开就当没存（订阅照常能用，只是后台不回显，重置一次即可）。
+function bytesToB64(bytes) { let bin = ""; for (const b of bytes) bin += String.fromCharCode(b); return btoa(bin); }
+function b64ToBytes(b64) { const bin = atob(b64); const out = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
+async function subPlainKey(env) {
+  const raw = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("zxys-sub-plain-v1:" + String(env.ADMIN_TOKEN || "")));
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+async function encryptSubPlain(env, plain) {
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await subPlainKey(env), new TextEncoder().encode(String(plain)));
+  return "enc1:" + bytesToB64(iv) + ":" + bytesToB64(new Uint8Array(ct));
+}
+async function decryptSubPlain(env, stored) {
+  const parts = String(stored).split(":");
+  if (parts.length !== 3 || parts[0] !== "enc1") return "";
   try {
-    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='sub_token_plain'").first();
-    return row && row.value ? row.value : "";
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64ToBytes(parts[1]) }, await subPlainKey(env), b64ToBytes(parts[2]));
+    return new TextDecoder().decode(pt);
   } catch { return ""; }
 }
+async function getSubPlain(env) {
+  let stored = "";
+  try {
+    const row = await env.DB.prepare("SELECT value FROM settings WHERE key='sub_token_plain'").first();
+    stored = row && row.value ? String(row.value) : "";
+  } catch { return ""; }
+  if (!stored) return "";
+  if (stored.startsWith("enc1:")) return decryptSubPlain(env, stored);
+  // 旧明文行：读出后改存密文（令牌值不变，播放器里的订阅链接照常可用）
+  try { await setSubPlain(env, stored); } catch {}
+  return stored;
+}
 async function setSubPlain(env, plain) {
+  const enc = await encryptSubPlain(env, plain);
   await env.DB.prepare(
     "INSERT INTO settings (key, value, updated_at) VALUES ('sub_token_plain', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')"
-  ).bind(plain).run();
+  ).bind(enc).run();
 }
-// ---------- 管理口令：后台可改成好记的，D1 只存 SHA-256 哈希；没改过认 ADMIN_TOKEN secret ----------
+// ---------- 管理口令：后台可改成好记的，D1 存 PBKDF2-SHA256 加盐哈希（pbkdf2$迭代$盐$哈希）；没改过认 ADMIN_TOKEN secret ----------
+// 2027-01 安全修：旧版无盐 SHA-256 照认，登录成功后自动升级成 PBKDF2。
+// Workers 的 PBKDF2 迭代上限就是 100000；若免费档登录报 CPU 超限（1102），可设变量 PASSWORD_PBKDF2_ITER 调小（新哈希生效，旧哈希按自带迭代数校验）。
+const PBKDF2_DEFAULT_ITER = 100000;
+async function pbkdf2Hex(password, saltBytes, iter) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(password)), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: saltBytes, iterations: iter }, key, 256);
+  return Array.from(new Uint8Array(bits)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function hashAdminPassword(env, password) {
+  const iter = clampInt(env && env.PASSWORD_PBKDF2_ITER, PBKDF2_DEFAULT_ITER, 10000, PBKDF2_DEFAULT_ITER);
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  return "pbkdf2$" + iter + "$" + bytesToB64(salt) + "$" + (await pbkdf2Hex(password, salt, iter));
+}
+async function verifyAdminPasswordHash(password, stored) {
+  const v = String(stored || "");
+  if (v.startsWith("pbkdf2$")) {
+    const parts = v.split("$");
+    if (parts.length !== 4) return { ok: false };
+    const iter = parseInt(parts[1], 10);
+    if (!Number.isFinite(iter) || iter < 1 || iter > PBKDF2_DEFAULT_ITER) return { ok: false };
+    let salt;
+    try { salt = b64ToBytes(parts[2]); } catch { return { ok: false }; }
+    return { ok: timingSafeEqual(await pbkdf2Hex(password, salt, iter), parts[3]) };
+  }
+  return { ok: timingSafeEqual(await sha256hex(password), v), legacy: true };
+}
 async function getAdminPasswordRecord(env) {
   try {
     const row = await env.DB.prepare("SELECT value, updated_at FROM settings WHERE key='admin_password_hash'").first();
@@ -242,13 +314,18 @@ async function getAdminPasswordRecord(env) {
   } catch { return null; }
 }
 async function setAdminPasswordHash(env, hash) {
+  pwHashCache = { at: Date.now(), value: String(hash || "") };
   await env.DB.prepare(
     "INSERT INTO settings (key, value, updated_at) VALUES ('admin_password_hash', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')"
   ).bind(hash).run();
 }
 async function verifyLoginPassword(env, token) {
   const rec = await getAdminPasswordRecord(env);
-  if (rec && rec.value) return timingSafeEqual(await sha256hex(token), rec.value);
+  if (rec && rec.value) {
+    const r = await verifyAdminPasswordHash(token, rec.value);
+    if (r.ok && r.legacy) { try { await setAdminPasswordHash(env, await hashAdminPassword(env, token)); } catch {} }
+    return r.ok;
+  }
   return timingSafeEqual(token, String(env.ADMIN_TOKEN));
 }
 let subHashCache = { at: 0, value: null };
@@ -256,9 +333,10 @@ async function cmsAuth(env, req, url) {
   if (await hasValidSession(env, req)) return { ok: true, via: "cookie" };
   const tk = (url.searchParams.get("tk") || url.searchParams.get("token") || "").trim();
   if (!tk) return { ok: false, status: 401, msg: "未授权：请在导入地址后带个人订阅令牌 ?tk=…（后台「我的订阅」里生成）" };
-  // D1 省读：订阅令牌哈希 isolate 缓存 10 分钟（2026-12-18 D1 当日读额度被打满的教训）
+  // D1 省读：订阅令牌哈希 isolate 缓存 60 秒（2026-12-18 D1 当日读额度被打满的教训）。
+  // 重置令牌：本 isolate 立即生效，其它 isolate 最多 60 秒内生效；代价约 1 行读/分钟/活跃 isolate（一天最多 ~1440 行/isolate，远小于 500 万）。
   let rec = null;
-  if (subHashCache.value && Date.now() - subHashCache.at < 3600000) rec = { value: subHashCache.value };
+  if (subHashCache.value && Date.now() - subHashCache.at < 60000) rec = { value: subHashCache.value };
   else {
     rec = await getSubRecord(env);
     if (rec && rec.value) subHashCache = { at: Date.now(), value: rec.value };
@@ -496,7 +574,7 @@ async function probeLiveLine(env, rawUrl) {
   const timer = setTimeout(() => ctrl.abort(), Math.min(2500, remain()));
   let res;
   try {
-    res = await fetch(segUrl, { redirect: 'follow', signal: ctrl.signal,
+    res = await fetchFollowValidated(env, segUrl, { signal: ctrl.signal,
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'Accept': '*/*', 'Range': 'bytes=0-65535' } });
   } catch {
     clearTimeout(timer);
@@ -695,7 +773,7 @@ async function handleLivePlay(env, req, url, ctx) {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 8000);
         try {
-          const r = await fetch(segUrl, { redirect: 'follow', signal: ctrl.signal,
+          const r = await fetchFollowValidated(env, segUrl, { signal: ctrl.signal,
             headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'Accept': '*/*' } });
           if (r.ok && r.body) {
             const h = { 'Content-Type': r.headers.get('Content-Type') || 'video/mp2t', 'Cache-Control': 'public, max-age=3600', 'Access-Control-Allow-Origin': '*' };
@@ -731,7 +809,7 @@ async function handleLiveSeg(env, req, url, ctx) {
   if (range) upHeaders['Range'] = range;
   let res;
   try {
-    res = await fetch(rawUrl, { method: req.method === 'HEAD' ? 'HEAD' : 'GET', redirect: 'follow', signal: ctrl.signal, headers: upHeaders });
+    res = await fetchFollowValidated(env, rawUrl, { method: req.method === 'HEAD' ? 'HEAD' : 'GET', signal: ctrl.signal, headers: upHeaders });
   } catch { clearTimeout(timer); return json({ error: "segment fetch failed" }, 502); }
   clearTimeout(timer); // 只限响应头等待；body 流式转发不设总时限，慢网不截断
   if ((!res.ok && res.status !== 206) || (req.method !== 'HEAD' && !res.body)) {
@@ -2345,6 +2423,25 @@ function validateUpstreamUrl(urlStr, env) {
     if (!(allowLocal && isLoopbackHost(host))) return "已拦截内网/环回/保留地址（SSRF 防护）";
   }
   return null;
+}
+// 手动跟随重定向（最多 3 跳），每跳都过 validateUpstreamUrl（2027-01 安全修：直播分片原来 redirect:'follow' 不复核中间跳）。
+// 返回最终非 3xx 响应（body 不读，调用方照旧流式转发）；init.signal 由调用方控制超时。
+async function fetchFollowValidated(env, urlStr, init) {
+  let current = String(urlStr);
+  for (let hop = 0; hop <= 3; hop++) {
+    const bad = validateUpstreamUrl(current, env);
+    if (bad) throw new Error("SSRF 防护拦截：" + bad);
+    const res = await fetch(current, { ...init, redirect: "manual" });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("Location");
+      try { if (res.body) await res.body.cancel(); } catch {}
+      if (!loc) throw new Error("redirect without location");
+      current = new URL(loc, current).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error("too many redirects");
 }
 async function fetchUpstreamJson(urlStr, env, opts) {
   const timeoutMs = (opts && opts.timeoutMs) || 12000;
@@ -4128,7 +4225,7 @@ async function handleAdmin(env, req, url, ctx) {
   }
   if (path === "/api/admin/subscription/rotate" && method === "POST") {
     const body = await readJsonBody(req);
-    if (!(body.confirm === true || body.confirm === 1)) return json({ error: "重置需二次确认：请带 confirm=true（旧令牌将立即失效，壳要改填新地址）" }, 400);
+    if (!(body.confirm === true || body.confirm === 1)) return json({ error: "重置需二次确认：请带 confirm=true（旧令牌约 1 分钟内失效，壳要改填新地址）" }, 400);
     const plain = randomToken();
     await setSubHash(env, await sha256hex(plain));
     await setSubPlain(env, plain);
@@ -4143,8 +4240,12 @@ async function handleAdmin(env, req, url, ctx) {
     const pw2 = str(body.confirm_password || body.confirm || "").trim();
     if (pw.length < 6) return json({ error: "新口令至少 6 位" }, 400);
     if (pw !== pw2) return json({ error: "两次输入的新口令不一致" }, 400);
-    await setAdminPasswordHash(env, await sha256hex(pw));
-    return json({ ok: true, note: "口令已改好，下次登录用新口令；当前会话不受影响。" });
+    await setAdminPasswordHash(env, await hashAdminPassword(env, pw));
+    // 改口令后旧会话全部失效（签名密钥含口令哈希）；给当前这个浏览器发一张新会话，本人不用重登
+    return new Response(JSON.stringify({ ok: true, note: "口令已改好，下次登录用新口令；其它设备上的登录已失效，当前页面不受影响。" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json; charset=utf-8", "X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store", "Set-Cookie": await makeSessionCookie(env) },
+    });
   }
 
   if (path === "/api/admin/sources" && method === "GET") {
@@ -4666,7 +4767,7 @@ label.chk input{min-height:0;width:18px;height:18px;margin-top:2px}
 <div style="height:8px"></div>
 <button class="btn pri big" id="subCopy" type="button" disabled>复制导入地址</button>
 <div style="margin-top:26px;border-top:1px dashed #d3daf2;padding-top:14px">
-<p style="color:#b02a3f;font-weight:700">危险操作：重新生成后旧链接立即失效，播放器要改填新地址。没泄露别点。</p>
+<p style="color:#b02a3f;font-weight:700">危险操作：重新生成后旧链接约 1 分钟内失效，播放器要改填新地址。没泄露别点。</p>
 <button class="btn del" id="subRotate" type="button">重新生成链接（旧链接会失效）</button></div>
 <h3 style="margin:18px 0 4px;font-size:17px">网盘解析</h3>
 <p>阿里/夸克网盘线点开能播，要先扫码绑定自己的账号。凭证只存在你自己的解析站里。</p>
@@ -4764,7 +4865,7 @@ https://www.example.com/movie/456.html"></textarea>
 </div>
 <div class="card">
 <h2>修改管理口令</h2>
-<p>改成你好记的口令，下次登录（前台和后台同一个）就用新口令；改完当前会话不踢，旧口令立即失效。至少 6 位，只存哈希不存明文。</p>
+<p>改成你好记的口令，下次登录（前台和后台同一个）就用新口令；改完当前页面保持登录，其它设备上的登录会失效，旧口令立即失效。至少 6 位，只存哈希不存明文。</p>
 <div class="row"><input id="newPw" type="password" placeholder="新口令（至少6位）" autocomplete="new-password" style="flex:1;min-width:160px">
 <input id="confirmPw" type="password" placeholder="再输一遍新口令" autocomplete="new-password" style="flex:1;min-width:160px">
 <button class="btn pri" id="savePw" type="button">保存新口令</button></div>
@@ -4848,7 +4949,7 @@ function loadSub(){
   }).catch(function(e){ document.getElementById('subState').textContent='订阅链接读取失败：'+e.message+'（刷新页面重试）'; showErr(e.message); });
 }
 document.getElementById('subRotate').addEventListener('click',function(){
-  if(!confirm('确定重新生成订阅令牌？旧令牌立即失效，播放器要改填新地址。')) return;
+  if(!confirm('确定重新生成订阅令牌？旧令牌约 1 分钟内失效，播放器要改填新地址。')) return;
   if(!confirm('再确认一次：真的重新生成？旧链接马上不能用。')) return;
   api('/api/admin/subscription/rotate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:true})}).then(function(d){
     setSubUrl(d.import_url,d.vod_url,d.live_url,d.vod_xml_url,d.live_m3u_url);
