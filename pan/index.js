@@ -2906,9 +2906,11 @@ function loadStatus(auto){fetch('/api/status').then(function(r){return r.json()}
 loadStatus(true);
 </script></body></html>`;
 
-async function adminSessionOk(env, req, url) {
+// ?t= 只在 /admin 入口认（采集站后台签的 1 小时链接），认完种 Cookie 并 302 去掉地址栏里的 t；
+// /api/* 只认 Cookie（2027-01 安全修：签名不再留在浏览历史/Referer 里）。
+async function adminSessionOk(env, req, url, allowQuery) {
   if (!env.PAN_SIGN_KEY) return false;
-  const t = url.searchParams.get('t') || '';
+  const t = allowQuery ? (url.searchParams.get('t') || '') : '';
   const cookie = (req.headers.get('Cookie') || '').match(/pan_admin=([^;]+)/);
   const raw = t || (cookie && decodeURIComponent(cookie[1])) || '';
   const dot = raw.lastIndexOf('.');
@@ -3026,16 +3028,19 @@ export default {
       if (path === '/api/list') return await handleList(env, url);
       if (/^\/play(\.[a-z0-9]+)?$/i.test(path)) return await handlePlay(env, req, url);
       if (path === '/admin') {
-        if (!(await adminSessionOk(env, req, url))) {
+        if (!(await adminSessionOk(env, req, url, true))) {
           return new Response('从采集站后台点「网盘解析」进来扫码绑定。', { status: 401, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
         }
         const t = url.searchParams.get('t');
-        const headers = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' };
-        if (t) headers['Set-Cookie'] = 'pan_admin=' + encodeURIComponent(t) + '; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=86400';
-        return new Response(ADMIN_HTML, { headers });
+        if (t) {
+          // 签名链接换 Cookie 后跳回干净的 /admin
+          return new Response(null, { status: 302, headers: { 'Location': '/admin', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+            'Set-Cookie': 'pan_admin=' + encodeURIComponent(t) + '; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=86400' } });
+        }
+        return new Response(ADMIN_HTML, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
       }
       if (path.startsWith('/api/')) {
-        if (!(await adminSessionOk(env, req, url))) return json({ error: 'unauthorized' }, 401);
+        if (!(await adminSessionOk(env, req, url, false))) return json({ error: 'unauthorized' }, 401);
         if (path === '/api/usage') return json(await panUsage(env));
         if (path === '/api/cleanup' && req.method === 'POST') {
           const b = await req.json().catch(() => ({}));

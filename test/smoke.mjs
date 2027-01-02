@@ -38,7 +38,7 @@ const badLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type
 check("login wrong -> 401", badLogin.status === 401, "got " + badLogin.status);
 const goodLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: TOKEN }) });
 const setCookies = typeof goodLogin.headers.getSetCookie === "function" ? goodLogin.headers.getSetCookie() : [goodLogin.headers.get("set-cookie") || ""];
-const sessionCookie = (setCookies.find((c) => c.startsWith("zxys_session=")) || "").split(";")[0];
+let sessionCookie = (setCookies.find((c) => c.startsWith("zxys_session=")) || "").split(";")[0];
 check("login ok -> HttpOnly session cookie", goodLogin.status === 200 && sessionCookie.startsWith("zxys_session=") && setCookies.join(" ").includes("HttpOnly"), "got " + goodLogin.status);
 
 // 管理鉴权：无凭据 401，Bearer 与 Cookie 均可
@@ -209,8 +209,13 @@ const pwMismatch = await req("POST", "/api/admin/password", { cookie: sessionCoo
 check("password mismatch -> 400", pwMismatch.status === 400, "got " + pwMismatch.status);
 const pwChange = await req("POST", "/api/admin/password", { cookie: sessionCookie, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ new_password: "new-pass-123", confirm_password: "new-pass-123" }) });
 check("password change ok", pwChange.status === 200 && pwChange.data.ok === true, JSON.stringify(pwChange.data));
-const statsAfterPw = await req("GET", "/api/admin/stats", { cookie: sessionCookie });
-check("session kept after password change", statsAfterPw.status === 200, "got " + statsAfterPw.status);
+// 2027-01 安全修：改口令后旧会话失效；改口令的这个浏览器拿到新会话 Cookie，本人不用重登
+const pwChangeCookies = typeof pwChange.headers.getSetCookie === "function" ? pwChange.headers.getSetCookie() : [pwChange.headers.get("set-cookie") || ""];
+const renewedCookie = (pwChangeCookies.find((c) => c.startsWith("zxys_session=")) || "").split(";")[0];
+const oldSessionAfterPw = await req("GET", "/api/admin/stats", { cookie: sessionCookie });
+check("old session invalid after password change", oldSessionAfterPw.status === 401, "got " + oldSessionAfterPw.status);
+const statsAfterPw = await req("GET", "/api/admin/stats", { cookie: renewedCookie });
+check("session kept after password change (renewed cookie)", renewedCookie.startsWith("zxys_session=") && statsAfterPw.status === 200, "got " + statsAfterPw.status);
 const bearerAfterPw = await req("GET", "/api/admin/stats", { auth: "bearer" });
 check("Bearer ADMIN_TOKEN still ok after password change", bearerAfterPw.status === 200, "got " + bearerAfterPw.status);
 const oldPwLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: TOKEN }) });
@@ -220,6 +225,11 @@ check("new password login ok", newPwLogin.status === 200, "got " + newPwLogin.st
 // 恢复成初始口令，保证冒烟可重复跑
 const pwRestore = await req("POST", "/api/admin/password", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ new_password: TOKEN, confirm_password: TOKEN }) });
 check("password restore ok", pwRestore.status === 200, "got " + pwRestore.status);
+// 恢复口令后会话又轮换一次：重新登录拿新 Cookie 给后面的页面检查用
+const reLogin = await req("POST", "/api/auth/login", { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: TOKEN }) });
+const reCookies = typeof reLogin.headers.getSetCookie === "function" ? reLogin.headers.getSetCookie() : [reLogin.headers.get("set-cookie") || ""];
+sessionCookie = (reCookies.find((c) => c.startsWith("zxys_session=")) || "").split(";")[0];
+check("re-login after password restore ok", reLogin.status === 200 && sessionCookie.startsWith("zxys_session="), "got " + reLogin.status);
 
 // 2.0 网页采集：建源/模板校验/批量导入/成人页过滤/关键词搜索/删除清理
 const webBadTpl = await req("POST", "/api/admin/web-sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "x", base_url: "http://127.0.0.1:8788", search_url_template: "http://127.0.0.1:8788/web/search", rights_confirmed: true }) });
@@ -309,11 +319,25 @@ for (let i = 0; i < 20; i++) {
   if (r.status === 200 && r.data.code === 1) perfOk++;
 }
 check("perf 20 consecutive cms requests all 200", perfOk === 20, "ok=" + perfOk + "/20");
+// 服务端测速（2027-01-02）：先把同名快慢两条搜进库，检测后快的排前面
+const spdBefore = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测速剧")));
+check("speed test items searched into library", (spdBefore.data.list || []).some((x) => x.vod_name === "测速剧"), JSON.stringify(spdBefore.data.list));
 // 播放源检测：404 连续2次标 dead，首页过滤、搜索保留并标注可能失效；可达条目不受影响
 const chk1 = await req("POST", "/api/admin/check-plays", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: 30 }) });
 check("play check round1 checked>0 dead>=1", chk1.status === 200 && chk1.data.checked > 0 && chk1.data.dead >= 1, JSON.stringify(chk1.data));
 const chk2 = await req("POST", "/api/admin/check-plays", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: 30 }) });
 check("play check round2 newly_dead>=1", chk2.status === 200 && chk2.data.newly_dead >= 1, JSON.stringify(chk2.data));
+check("play check stays within subrequest budget (<=40/调用)", chk1.data.subrequests > 0 && chk1.data.subrequests <= 40 && chk2.data.subrequests <= 40, JSON.stringify([chk1.data, chk2.data]));
+// 第三轮把预算没轮到的补完（线上就是下一个槽位接着查）
+const chk3 = await req("POST", "/api/admin/check-plays", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: 30 }) });
+check("play check measured segment speed", (chk1.data.speed_measured + chk2.data.speed_measured + chk3.data.speed_measured) >= 2, JSON.stringify([chk1.data, chk2.data, chk3.data]));
+const spdSearch = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测速")));
+const spdHits = (spdSearch.data.list || []).filter((x) => x.vod_name === "测速剧");
+check("search ranks fast line first (慢片 <300kbps 排后)", spdHits.length >= 1 && (spdHits[0].vod_remarks || "").includes("快片"), JSON.stringify(spdSearch.data.list));
+const spdSlowHit = (spdBefore.data.list || []).find((x) => x.vod_name === "测速剧");
+const spdDetail = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(spdSlowHit ? spdSlowHit.vod_id : "0")));
+const spdD0 = (spdDetail.data.list || [])[0] || {};
+check("detail orders lines fast then slow", (spdD0.vod_play_from || "").split("$$$")[0] === "快线" && (spdD0.vod_play_from || "").includes("慢线"), JSON.stringify(spdD0.vod_play_from));
 const homeAfterDead = await req("GET", cmsPath("/api.php/provide/vod/?ac=list&pg=1&limit=21"));
 check("home excludes dead item 105", !(homeAfterDead.data.list || []).some((x) => x.vod_name === "测试片目105"), JSON.stringify((homeAfterDead.data.list || []).map((x) => x.vod_name)));
 const searchDead = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测试片目105")));
@@ -393,6 +417,13 @@ check("admin page music block", musicAdminPage.status === 200 && musicAdminPage.
 const musicClear = await req("PUT", "/api/admin/music-sources", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sources: [] }) });
 const cfgMusicEmpty = await req("GET", cmsPath("/config.json"));
 check("config music empty array after clear", musicClear.status === 200 && Array.isArray(cfgMusicEmpty.data.music) && cfgMusicEmpty.data.music.length === 0, JSON.stringify(cfgMusicEmpty.data.music));
+
+// D1 用量账（2027-01）：管理接口回当天累计 + 上限 + 护栏状态；未登录 401
+const d1NoAuth = await req("GET", "/api/admin/d1-usage");
+check("d1-usage without auth -> 401", d1NoAuth.status === 401, "got " + d1NoAuth.status);
+const d1u = await req("GET", "/api/admin/d1-usage", { auth: "bearer" });
+check("d1-usage counts today's rows", d1u.status === 200 && /^\d{4}-\d{2}-\d{2}$/.test(d1u.data.day || "") && d1u.data.reads > 0 && d1u.data.writes > 0
+  && d1u.data.limits && d1u.data.limits.reads === 5000000 && d1u.data.limits.writes === 100000 && d1u.data.guard_active === false, JSON.stringify(d1u.data).slice(0, 300));
 
 console.log("SMOKE_RESULT passed=" + passed + " failed=" + failed);
 process.exit(failed ? 1 : 0);

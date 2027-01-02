@@ -1,0 +1,29 @@
+# 冒烟测试：只跑本地（假上游 + wrangler dev --local + 本地 D1），不部署、不连 Cloudflare 账号。
+name: smoke
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: "true"
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: 语法检查（全部模块 + pan）
+        run: npm test
+      - name: 打包干跑
+        run: npx wrangler deploy --dry-run --outdir dist-test
+      - name: 冒烟（迁移 + 假上游 + wrangler dev + smoke.mjs）
+        run: bash test/run-smoke.sh
