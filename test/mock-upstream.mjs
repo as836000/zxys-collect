@@ -55,6 +55,9 @@ const EXTRA = [
   makeItem(206, { vod_name: "量子独有剧", vod_play_from: "liangzi$$$lzm3u8", vod_play_url: "第1集$http://127.0.0.1:8788/share206$$$第1集$http://127.0.0.1:8788/dead206.m3u8" }),
   // 正剧在上游搜索第 2 页（仿如意搜《狂飙》）
   makeItem(207, { vod_name: "分页正剧" }),
+  // 服务端测速（2027-01-02）：同名两条，慢线首分片约 210kbps，快线走 master→子列表→首分片瞬间下完；快的应排前面
+  makeItem(211, { vod_name: "测速剧", vod_remarks: "慢片", vod_play_from: "慢线", vod_play_url: "第1集$http://127.0.0.1:8788/spd/slow211.m3u8" }),
+  makeItem(212, { vod_name: "测速剧", vod_remarks: "快片", vod_play_from: "快线", vod_play_url: "第1集$http://127.0.0.1:8788/spd/fast212.m3u8" }),
 ];
 
 function sendJson(res, obj) {
@@ -77,6 +80,35 @@ const server = http.createServer((req, res) => {
       return res.end("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n" + main.split("\n").slice(0, 20).join("\n") + "\n" + ad + main.split("\n").slice(20).join("\n") + "\n#EXT-X-ENDLIST\n");
     }
     return res.end("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXT-X-ENDLIST\n");
+  }
+  // 测速用：列表与分片（快分片 256KB 一次发完；慢分片 64KB 每 350ms 发 8KB，约 2.5 秒 ≈ 210kbps）
+  if (path === "/spd/slow211.m3u8") {
+    res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" });
+    return res.end("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/spdseg/slow0.ts\n#EXTINF:4.0,\n/spdseg/slow1.ts\n#EXT-X-ENDLIST\n");
+  }
+  if (path === "/spd/fast212.m3u8") {
+    res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" });
+    return res.end("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1200000\nfast212/index.m3u8\n");
+  }
+  if (path === "/spd/fast212/index.m3u8") {
+    res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" });
+    return res.end("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXT-X-ENDLIST\n");
+  }
+  if (path.startsWith("/spd/fast212/seg")) {
+    const buf = Buffer.alloc(256 * 1024, 0x47);
+    res.writeHead(200, { "Content-Type": "video/mp2t", "Content-Length": String(buf.length) });
+    return res.end(buf);
+  }
+  if (path.startsWith("/spdseg/slow")) {
+    res.writeHead(200, { "Content-Type": "video/mp2t", "Content-Length": String(64 * 1024) });
+    let sent = 0;
+    const tick = () => {
+      if (res.destroyed) return;
+      res.write(Buffer.alloc(8 * 1024, 0x47)); sent++;
+      if (sent >= 8) return res.end();
+      setTimeout(tick, 350);
+    };
+    return tick();
   }
   if (path.startsWith("/dead")) { res.writeHead(404); return res.end("gone"); }
   const isProvide =

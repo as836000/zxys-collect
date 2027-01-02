@@ -21,7 +21,9 @@ export async function handleScheduled(event, env, ctx) {
         try { await runD1Job(env, "cron_counts", false, (e) => refreshListCounts(e)); } catch {}
       }
       if (slot % 4 === 0) await runD1Job(env, "cron_grams", true, (e) => backfillItemGrams(e, 150)); // 二字组存量回填：每 2 小时 150 条，写额度内慢慢补完自动切换
-      if (slot % 4 === 2) await runD1Job(env, "cron_play", true, (e) => runPlayChecks(e, 60)); // 每 2 小时查 60 条（与 6 小时采集轮错开），日 720 条
+      // 播放检测+测速（2027-01-02）：免费档每次调用外部请求上限 50，一轮只能实查约 12–20 条（预算见 playcheck.js），
+      // 所以除了 slot%4==2，slot%4==0 里不跑采集（slot%12!=0，采集要用外部请求）的槽也查，一天 20 轮约 300 条真查。
+      if (slot % 4 === 2 || (slot % 4 === 0 && slot % 12 !== 0)) await runD1Job(env, "cron_play", true, (e) => runPlayChecks(e, 30));
       // 直播表预热+探活轮转（2026-12-29 首线慢）：奇数槽是空档，每小时刷一次，
       // 每轮探最旧 12 条线，死线不排首线。origin 从现表代理地址取（主/备用各用各的）。
       if (slot % 2 === 1) {

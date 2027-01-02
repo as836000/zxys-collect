@@ -319,11 +319,25 @@ for (let i = 0; i < 20; i++) {
   if (r.status === 200 && r.data.code === 1) perfOk++;
 }
 check("perf 20 consecutive cms requests all 200", perfOk === 20, "ok=" + perfOk + "/20");
+// 服务端测速（2027-01-02）：先把同名快慢两条搜进库，检测后快的排前面
+const spdBefore = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测速剧")));
+check("speed test items searched into library", (spdBefore.data.list || []).some((x) => x.vod_name === "测速剧"), JSON.stringify(spdBefore.data.list));
 // 播放源检测：404 连续2次标 dead，首页过滤、搜索保留并标注可能失效；可达条目不受影响
 const chk1 = await req("POST", "/api/admin/check-plays", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: 30 }) });
 check("play check round1 checked>0 dead>=1", chk1.status === 200 && chk1.data.checked > 0 && chk1.data.dead >= 1, JSON.stringify(chk1.data));
 const chk2 = await req("POST", "/api/admin/check-plays", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: 30 }) });
 check("play check round2 newly_dead>=1", chk2.status === 200 && chk2.data.newly_dead >= 1, JSON.stringify(chk2.data));
+check("play check stays within subrequest budget (<=40/调用)", chk1.data.subrequests > 0 && chk1.data.subrequests <= 40 && chk2.data.subrequests <= 40, JSON.stringify([chk1.data, chk2.data]));
+// 第三轮把预算没轮到的补完（线上就是下一个槽位接着查）
+const chk3 = await req("POST", "/api/admin/check-plays", { auth: "bearer", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: 30 }) });
+check("play check measured segment speed", (chk1.data.speed_measured + chk2.data.speed_measured + chk3.data.speed_measured) >= 2, JSON.stringify([chk1.data, chk2.data, chk3.data]));
+const spdSearch = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测速")));
+const spdHits = (spdSearch.data.list || []).filter((x) => x.vod_name === "测速剧");
+check("search ranks fast line first (慢片 <300kbps 排后)", spdHits.length >= 1 && (spdHits[0].vod_remarks || "").includes("快片"), JSON.stringify(spdSearch.data.list));
+const spdSlowHit = (spdBefore.data.list || []).find((x) => x.vod_name === "测速剧");
+const spdDetail = await req("GET", cmsPath("/api.php/provide/vod/?ac=detail&ids=" + encodeURIComponent(spdSlowHit ? spdSlowHit.vod_id : "0")));
+const spdD0 = (spdDetail.data.list || [])[0] || {};
+check("detail orders lines fast then slow", (spdD0.vod_play_from || "").split("$$$")[0] === "快线" && (spdD0.vod_play_from || "").includes("慢线"), JSON.stringify(spdD0.vod_play_from));
 const homeAfterDead = await req("GET", cmsPath("/api.php/provide/vod/?ac=list&pg=1&limit=21"));
 check("home excludes dead item 105", !(homeAfterDead.data.list || []).some((x) => x.vod_name === "测试片目105"), JSON.stringify((homeAfterDead.data.list || []).map((x) => x.vod_name)));
 const searchDead = await req("GET", cmsPath("/api.php/provide/vod/?ac=videolist&wd=" + encodeURIComponent("测试片目105")));

@@ -233,6 +233,8 @@ npx wrangler secret put PAN_SIGN_KEY           # 自己起一个长随机串
 
 新增迁移后要在远程库执行一次：`npx wrangler d1 migrations apply zxys-collect --remote`（`npm run deploy` 会自动做；若 Cloudflare Workers Builds 的部署命令只是 `wrangler deploy`，需要手动跑）。迁移 `0017` 只改二字组触发器（改片名/删条目不再全表扫），不跑也不影响功能，只是省不下那部分 D1 读。
 
+**迁移 `0018`（测速列 `speed_kbps`）必须先于代码上线执行**：新代码的列表/搜索/详情查询都用到这一列，没建列会直接报错。合并到 main 之前先跑一次 `npx wrangler d1 migrations apply zxys-collect --remote`（或用 `npm run deploy` 部署）。
+
 ---
 
 作者指导，纯 AI 操作完成，有问题问它。

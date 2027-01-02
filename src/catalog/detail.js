@@ -1,4 +1,4 @@
-import { ITEM_DETAIL_COLS, RANK_ORDER_SQL, WEB_COLS, WEB_ID_OFFSET, coreTitle, isSuspectLine, mergeWebIntoRow, playRank, playVerified, titlesMatch, toVod, toWebVod, yearsCompatible } from "./model.js";
+import { ITEM_DETAIL_COLS, RANK_ORDER_SQL, WEB_COLS, WEB_ID_OFFSET, coreTitle, isSuspectLine, mergeWebIntoRow, playRank, playVerified, speedTier, titlesMatch, toVod, toWebVod, yearsCompatible } from "./model.js";
 import { enrichRowWithWeb, findMatchedItem, persistWebMatch, queryWebForRows } from "./web-merge.js";
 import { raceTimeout } from "../playback.js";
 import { buildUpstreamDetailUrl, listSearchableSources, searchUpstream, upsertItemsMerged } from "../sync.js";
@@ -64,7 +64,8 @@ export async function resolveWebDetail(env, webId, ctx, origin) {
   return webVod;
 }
 // 详情合并同片其他源的线路：播放器点开一条就能在详情里换到能播的线，不用退回搜索换条目。
-// 顺序：能播条目的线在前；同条目内 m3u8 直链线优先于分享页线（分享页靠嗅探、常失败）。
+// 顺序：能播条目的线在前；m3u8 直链线优先于分享页线（分享页靠嗅探、常失败）；再按测速档（快→未知→很慢）、估算起播用时。
+// 只读库里已有的检测结果，打开详情不现场测速（保持详情快）。
 export async function mergeSameTitleLines(env, row, vod) {
   try {
     const res = await env.DB.prepare(
@@ -80,13 +81,14 @@ export async function mergeSameTitleLines(env, row, vod) {
         const from = (froms[i] || ("线路" + (i + 1))).trim();
         if (isYoukuLine(from, u)) return;
         if (isSuspectLine(from) && !playVerified(r)) return; // 量子死线不输出，探活通过才放出
-        entries.push({ from, url: u, rank: playRank(r), m3u8: /\.m3u8(\?|$)/i.test(u) ? 0 : 1, ms: playVerified(r) && Number(r.check_ms) > 0 ? Number(r.check_ms) : 99999 });
+        const verified = playVerified(r);
+        entries.push({ from, url: u, rank: playRank(r), m3u8: /\.m3u8(\?|$)/i.test(u) ? 0 : 1, sp: verified ? speedTier(r) : 3, ms: verified && Number(r.check_ms) > 0 ? Number(r.check_ms) : 99999 });
       });
     };
     collect(row); others.forEach(collect);
     // 死线（连续2次确认失效）有能播替代就直接不输出，播放器不用逐条等看门狗；全死才保留兜底
     const usable = entries.filter((e) => e.rank < 3);
-    const ordered = (usable.length ? usable : entries).sort((a, b) => a.rank - b.rank || a.m3u8 - b.m3u8 || a.ms - b.ms);
+    const ordered = (usable.length ? usable : entries).sort((a, b) => a.rank - b.rank || a.m3u8 - b.m3u8 || a.sp - b.sp || a.ms - b.ms);
     const seenFrom = new Set(), fromOut = [], urlOut = [];
     for (const e of ordered) {
       if (seenFrom.has(e.from) || fromOut.length >= 6) continue;

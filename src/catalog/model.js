@@ -121,7 +121,7 @@ export function toVod(row, detail) {
 // 性能：列表/合并只查窄列，绝不 SELECT * 拉 raw_json/content/play_url 大字段（2026-12-18 线上 D1 过载 500 根因）
 export const CMS_MAX_LIMIT = 30;
 export const ITEM_LIST_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,actor,director,source_time,play_from,(play_url<>'') AS has_play,check_status,check_fails,checked_at";
-export const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time,check_status,check_fails,checked_at,check_ms";
+export const ITEM_DETAIL_COLS = "id,source_id,source_vod_id,title,sub_title,type_id,type_name,category,year,area,lang,pic,remarks,content,actor,director,play_from,play_url,down_from,down_url,source_time,check_status,check_fails,checked_at,check_ms,speed_kbps";
 export const WEB_COLS = "id,source_id,canonical_url,title,description,image_url,site_name,media_type,year,director,actors,duration,rating,collected_at,updated_at,matched_source_id,matched_vod_id,matched_at,play_from,play_url,play_fetched_at";
 // ---------- 网页资料合并进 App 输出 ----------
 // 匹配：规范化片名（去空格/标点）相等 + 季数兼容（一方没写季数可配，第一季≠第二季）+ 年份兼容（都有则须相等）。
@@ -212,7 +212,16 @@ export function hasUsableLine(r) {
 }
 // SQL 版「只有量子死线」判定（play_from 恰为量子两线且未探活通过）
 export const UNUSABLE_SQL = "(play_from IN ('liangzi$$$lzm3u8','lzm3u8','liangzi') AND NOT (checked_at IS NOT NULL AND COALESCE(check_fails,0)=0 AND COALESCE(check_status,'')<>'dead' AND checked_at > datetime('now','-7 days')))";
-export const RANK_ORDER_SQL = "(COALESCE(check_status,'')='dead' OR " + UNUSABLE_SQL + ") ASC, (COALESCE(check_fails,0)>0) ASC, (play_url='') ASC, (check_ms IS NULL) ASC, check_ms ASC";
+// 测速档（2027-01-02）：能用的里面 0=有测速且不慢（≥300kbps）→ 1=通但速度未知（旧数据/分片没拿到）→ 2=很慢（<300kbps）→ 3=没测过；
+// 同档按 check_ms（估算起播用时，越小越快）。死线/量子死线/嫌疑/无地址仍整体排最后，规则不变。SQL 与 JS（speedTier）两份须一致。
+export const SLOW_SPEED_KBPS = 300;
+export const SPEED_TIER_SQL = "(CASE WHEN check_ms IS NULL THEN 3 WHEN speed_kbps IS NULL THEN 1 WHEN speed_kbps < " + SLOW_SPEED_KBPS + " THEN 2 ELSE 0 END)";
+export function speedTier(r) {
+  if (!r || r.check_ms === null || r.check_ms === undefined || r.check_ms === "") return 3;
+  if (r.speed_kbps === null || r.speed_kbps === undefined || r.speed_kbps === "") return 1;
+  return Number(r.speed_kbps) < SLOW_SPEED_KBPS ? 2 : 0;
+}
+export const RANK_ORDER_SQL = "(COALESCE(check_status,'')='dead' OR " + UNUSABLE_SQL + ") ASC, (COALESCE(check_fails,0)>0) ASC, (play_url='') ASC, " + SPEED_TIER_SQL + " ASC, check_ms ASC";
 // 年份数值化：year 是文本（可能带后缀/为空），只认 19xx/20xx 开头，其余记 0 排最后。
 // 表达式须与迁移 0014 的部分索引逐字一致，首页排序才走索引不扫全表（D1 省读）。
 export const YEAR_SQL = "(CASE WHEN substr(trim(year),1,2) IN ('19','20') AND substr(trim(year),3,2) GLOB '[0-9][0-9]' THEN CAST(substr(trim(year),1,4) AS INTEGER) ELSE 0 END)";
