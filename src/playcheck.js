@@ -1,3 +1,4 @@
+import { HAS_SPEED_COL } from "./catalog/model.js";
 import { invalidateListCaches } from "./catalog/queries.js";
 import { validateUpstreamUrl } from "./upstream.js";
 import { clampInt, str } from "./util.js";
@@ -218,8 +219,10 @@ export async function runPlayChecks(env, limit) {
       const isOk = verdict === "ok" ? 1 : 0;
       try {
         // 仍是每条一句 UPDATE：测速结果并进同一句（speed_kbps 无索引，不多算写）；不通的保留旧测速
-        await env.DB.prepare("UPDATE items SET check_status=?, check_fails=?, checked_at=datetime('now'), check_ms=CASE WHEN ?=1 THEN ? ELSE check_ms END, speed_kbps=CASE WHEN ?=1 THEN ? ELSE speed_kbps END WHERE id=?")
+        if (HAS_SPEED_COL) await env.DB.prepare("UPDATE items SET check_status=?, check_fails=?, checked_at=datetime('now'), check_ms=CASE WHEN ?=1 THEN ? ELSE check_ms END, speed_kbps=CASE WHEN ?=1 THEN ? ELSE speed_kbps END WHERE id=?")
           .bind(status, fails, isOk, isOk ? ms : null, isOk, isOk ? kbps : null, row.id).run();
+        else await env.DB.prepare("UPDATE items SET check_status=?, check_fails=?, checked_at=datetime('now'), check_ms=CASE WHEN ?=1 THEN ? ELSE check_ms END WHERE id=?")
+          .bind(status, fails, isOk, isOk ? ms : null, row.id).run();
       } catch {}
     }
   };

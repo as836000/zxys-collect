@@ -33,7 +33,7 @@
 
 import { handleAdmin, handleCsvImport } from "./admin.js";
 import { cmsAuth, hasValidSession, loginClearFails, loginRateLimited, loginRecordFail, makeSessionCookie, verifyLoginPassword } from "./auth.js";
-import { titlesMatch } from "./catalog/model.js";
+import { ensureSpeedColumn, titlesMatch } from "./catalog/model.js";
 import { handleCms } from "./cms.js";
 import { maybeFlushUserD1, meteredEnv, userD1Meter } from "./d1guard.js";
 import { handleLive, handleLivePlay, handleLiveSeg } from "./live.js";
@@ -179,10 +179,12 @@ export default {
   async fetch(req, env, ctx) {
     // D1 计量：本请求（含它排的 waitUntil 后台活）的行读写记到 isolate 账上，门槛到了落盘一次
     const menv = meteredEnv(env, userD1Meter);
+    try { await ensureSpeedColumn(menv); } catch {}
     try { return await handleRequest(req, menv, ctx); }
     finally { try { maybeFlushUserD1(env, ctx); } catch {} }
   },
   async scheduled(event, env, ctx) {
+    try { await ensureSpeedColumn(env); } catch {}
     return handleScheduled(event, env, ctx);
   },
 };
