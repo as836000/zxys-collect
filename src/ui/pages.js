@@ -70,7 +70,7 @@ html[data-theme="dark"] .statebox{color:#a7adbb}
 </style>`;
 // ---------- 页面（亮色液态玻璃，手机优先；设置常量注入站名/投诉邮箱）----------
 export function complaintLine() {
-  return COMPLAINT_EMAIL ? COMPLAINT_EMAIL : "（部署时填写真实联系邮箱）";
+  return COMPLAINT_EMAIL || "";
 }
 export function loginPage() {
   return `<!doctype html>
@@ -106,7 +106,7 @@ label{display:block;text-align:left;font-size:13px;color:#5d6785;font-weight:600
 <div class="err" id="err"></div>
 <div class="notes"><b>登录后去哪：</b>目录海报墙和后台管理共用同一个登录会话。<br><b>会话：</b>登录成功发 HttpOnly Cookie，7 天过期；过期自动回登录页。<br><b>口令来源：</b>初始口令在 Worker secret 里；后台改过口令后认新口令（只存哈希），聊天和仓库里都没有明文。</div>
 </div>
-<p class="foot">本站仅保存目录元数据，不保存、不转发视频文件。<br>权利方投诉与下架联系：${complaintLine()}</p>
+<p class="foot">本站仅保存目录元数据，不保存、不转发视频文件。${complaintLine() ? '<br>权利方投诉与下架联系：' + complaintLine() : ''}</p>
 </div>
 <script>
 var next=new URLSearchParams(location.search).get('next')||'/';
@@ -186,7 +186,7 @@ header{display:flex;align-items:center;gap:8px;padding:10px 14px;border-radius:2
 <div class="statebox glass" id="emptyBox"><b>没有找到匹配的目录</b>换个关键词再试试</div>
 <div class="statebox glass" id="failBox"><b>网络出了点问题</b><br><button id="retryBtn" type="button">重新加载</button></div>
 <div id="moreWrap"><button id="more" type="button">加载更多</button></div>
-<p class="foot">本站仅保存目录元数据，不保存、不转发视频文件。权利方投诉与下架联系：${complaintLine()}<br>全部接口由站长自行确认有权使用，违规源可一键停用下架。本站为个人自用目录，不公开收录。</p>
+<p class="foot">本站仅保存目录元数据，不保存、不转发视频文件。${complaintLine() ? '权利方投诉与下架联系：' + complaintLine() : ''}<br>全部接口由站长自行确认有权使用，违规源可一键停用下架。本站为个人自用目录，不公开收录。</p>
 </div>
 <div class="sheetwrap" id="sheetWrap"><div class="sheet" id="sheet"></div></div>
 <script>
@@ -511,7 +511,7 @@ https://www.example.com/movie/456.html"></textarea>
 <pre id="logs">—</pre>
 <div class="row"><button class="btn" id="logPrev" type="button">上一页</button><span id="logPageInfo"></span><button class="btn" id="logNext" type="button">下一页</button></div>
 <h2 style="margin-top:18px">设置说明</h2>
-<p>定时采集：每 6 小时一轮（北京时间 2/8/14/20 点），每源先拉最新页+历年各一页+老库一页；播放检测每 2 小时跑一轮（死线当天确认、按延迟排线路）。初始口令存于 Worker secret ADMIN_TOKEN，后台改过的口令只存哈希，页面不回显明文。权利方投诉下架联系：${complaintLine()}（部署时填真实邮箱，违规源在上面停用即可下架。）</p>
+<p>定时采集：每 6 小时一轮（北京时间 2/8/14/20 点），每源先拉最新页+历年各一页+老库一页；播放检测每 2 小时跑一轮（死线当天确认、按延迟排线路）。初始口令存于 Worker secret ADMIN_TOKEN，后台改过的口令只存哈希，页面不回显明文。违规源在上面停用即可下架。</p>
 </div>
 <div class="card">
 <h2>修改管理口令</h2>

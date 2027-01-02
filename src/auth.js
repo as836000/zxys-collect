@@ -118,7 +118,7 @@ export async function setSubPlain(env, plain) {
 // ---------- 管理口令：后台可改成好记的，D1 存 PBKDF2-SHA256 加盐哈希（pbkdf2$迭代$盐$哈希）；没改过认 ADMIN_TOKEN secret ----------
 // 2027-01 安全修：旧版无盐 SHA-256 照认，登录成功后自动升级成 PBKDF2。
 // Workers 的 PBKDF2 迭代上限就是 100000；若免费档登录报 CPU 超限（1102），可设变量 PASSWORD_PBKDF2_ITER 调小（新哈希生效，旧哈希按自带迭代数校验）。
-export const PBKDF2_DEFAULT_ITER = 100000;
+export const PBKDF2_DEFAULT_ITER = 50000; // 免费档 CPU 10ms：10 万轮约 15ms 会 1102，默认 5 万
 export async function pbkdf2Hex(password, saltBytes, iter) {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(password)), "PBKDF2", false, ["deriveBits"]);
   const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: saltBytes, iterations: iter }, key, 256);
@@ -136,7 +136,7 @@ export async function verifyAdminPasswordHash(password, stored) {
     const parts = v.split("$");
     if (parts.length !== 4) return { ok: false };
     const iter = parseInt(parts[1], 10);
-    if (!Number.isFinite(iter) || iter < 1 || iter > PBKDF2_DEFAULT_ITER) return { ok: false };
+    if (!Number.isFinite(iter) || iter < 1 || iter > 100000) return { ok: false };
     let salt;
     try { salt = b64ToBytes(parts[2]); } catch { return { ok: false }; }
     return { ok: timingSafeEqual(await pbkdf2Hex(password, salt, iter), parts[3]) };
