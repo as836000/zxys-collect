@@ -19,6 +19,19 @@ export function stripYoukuLines(vod) {
   vod.vod_play_from = fo.join("$$$"); vod.vod_play_url = uo.join("$$$");
   return vod;
 }
+// 2027-01-02 Lin 定：夸克空间太小大文件转存不进去，删夸克线——输出不再出夸克网盘/转码，阿里(100G够用)/百度保留。
+export function isQuarkLine(from, url) {
+  if (/^(夸克网盘|夸克转码|夸克|quark)$/i.test(str(from).trim())) return true;
+  return /pan\.quark\.cn/i.test(str(url));
+}
+export function stripQuarkLines(vod) {
+  if (!vod || !vod.vod_play_url) return vod;
+  const froms = str(vod.vod_play_from).split("$$$"), urls = str(vod.vod_play_url).split("$$$");
+  const fo = [], uo = [];
+  urls.forEach((u, i) => { if (u.trim() && !isQuarkLine(froms[i], u)) { fo.push((froms[i] || ("线路" + (i + 1))).trim()); uo.push(u); } });
+  vod.vod_play_from = fo.join("$$$"); vod.vod_play_url = uo.join("$$$");
+  return vod;
+}
 export const PLATFORM_PARSE_FLAGS = ['qiyi', 'iqiyi', '爱奇艺', 'qq', '腾讯', 'mgtv', '芒果', 'acfun', 'bilibili', '哔哩'];
 // ---------- 音乐音源订阅（2026-12-31 Lin 定）：只存 LX/MF 脚本链接，不存脚本本体 ----------
 // 列表存 D1 settings 一行 JSON（music_sources），config 只输出 enabled 的，

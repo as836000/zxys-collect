@@ -41,7 +41,7 @@ export function parseTelegramMessages(html) {
     const size = (text.match(/大小：\s*([\d.]+\s*[GM]B)/i) || [])[1] || '';
     const links = [];
     const seen = new Set();
-    for (const m of text.matchAll(/https:\/\/(?:www\.alipan\.com|www\.aliyundrive\.com|pan\.quark\.cn|pan\.baidu\.com)\/s\/[A-Za-z0-9_-]+(?:\?pwd=[A-Za-z0-9]+)?/g)) {
+    for (const m of text.matchAll(/https:\/\/(?:www\.alipan\.com|www\.aliyundrive\.com|pan\.baidu\.com)\/s\/[A-Za-z0-9_-]+(?:\?pwd=[A-Za-z0-9]+)?/g)) {
       const u = m[0]; if (seen.has(u)) continue; seen.add(u);
       const from = u.includes('quark') ? '夸克网盘' : u.includes('baidu') ? '百度网盘' : '阿里云盘';
       links.push({ from, url: u });
@@ -105,7 +105,7 @@ export async function collectWpzsouSearch(env, source, keyword, taskId) {
   };
   const groups = new Map();
   for (const it of items) {
-    if (!['aliyun', 'quark', 'baidu'].includes(it.provider)) continue;
+    if (!['aliyun', 'baidu'].includes(it.provider)) continue;
     if (it.linkStatus === 'invalid') continue;
     if (ADULT_BLOCK_RE.test(str(it.title) + ' ' + str(it.description))) continue;
     const title = cleanPanTitle(it.title);
@@ -121,7 +121,7 @@ export async function collectWpzsouSearch(env, source, keyword, taskId) {
   const results = [];
   for (const g of ordered) {
     const links = [];
-    for (const prov of ['aliyun', 'quark', 'baidu']) {
+    for (const prov of ['aliyun', 'baidu']) {
       const cands = g.byProvider[prov].sort((a, b) => score(b) - score(a)).slice(0, 4);
       for (const cand of cands) {
         const u = await wpzsouTransfer(cand, keyword);

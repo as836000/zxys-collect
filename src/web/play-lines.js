@@ -1,6 +1,6 @@
 import { panTitleKey } from "../catalog/model.js";
 import { raceTimeout } from "../playback.js";
-import { isYoukuLine, isYoukuWebItem } from "../tvbox-config.js";
+import { isQuarkLine, isYoukuLine, isYoukuWebItem } from "../tvbox-config.js";
 import { ADULT_BLOCK_RE, html, sleep, str } from "../util.js";
 import { decodeHtml, fetchPublicHtml, isAdultWebMeta, parseWebMetadata, stripTags } from "./html.js";
 import { isMaccmsWebItem, isPanWebItem, isWpzsouWebItem, isYoutubeWebItem } from "./pan-search.js";
@@ -148,7 +148,7 @@ export async function appendWebPlayLines(env, vod, candidates, ctx, origin) {
       lu.forEach((u, i) => {
         const from = (lf[i] || "网页线").trim();
         const isPanFrom = /^(阿里云盘|夸克网盘|百度网盘)$/.test(from);
-        if (!u.trim() || isYoukuLine(from, u) || (seen.has(from) && !isPanFrom) || froms.length >= 12) return;
+        if (!u.trim() || isYoukuLine(from, u) || isQuarkLine(from, u) || (seen.has(from) && !isPanFrom) || froms.length >= 12) return;
         // iOS 老版 parsePlayUrl 只保留含 .m3u8/.mp4 的线路（有直链线时 watch/分享线全被过滤，
         // 给这类集数地址加 zxys=.mp4 查询参数绕过过滤
         // （# 是集数分隔符不能用片段），watch/分享站忽略未知参数，链接本身不变。

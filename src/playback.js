@@ -1,6 +1,6 @@
 import { hasValidSession } from "./auth.js";
 import { BAIDU_SHARE_RE, PAN_SHARE_RE, baiduAlive, panListFiles, signedPanPlayUrl } from "./pan-client.js";
-import { stripYoukuLines } from "./tvbox-config.js";
+import { stripQuarkLines, stripYoukuLines } from "./tvbox-config.js";
 import { validateUpstreamUrl } from "./upstream.js";
 import { MAX_UPSTREAM_BYTES, hmacHex, json, timingSafeEqual } from "./util.js";
 
@@ -34,6 +34,7 @@ export function raceTimeout(promise, ms, fallback) {
 }
 export async function rewriteVodPlayUrls(env, origin, vod, ctx) {
   stripYoukuLines(vod);
+  stripQuarkLines(vod);
   if (!vod || !vod.vod_play_url || !env.ADMIN_TOKEN) return vod;
   const lines = String(vod.vod_play_url).split("$$$");
   // 网盘分享并行展开（原串行：阿里+夸克各等一遍，冷详情13秒超播放器超时）
