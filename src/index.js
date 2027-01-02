@@ -348,6 +348,145 @@ async function cmsAuth(env, req, url) {
 }
 
 
+// ---------- D1 用量计量 + 每日护栏（2027-01 加；Lin：「D1 每天得确保够用」）----------
+// 免费档：读 500 万行/天、写 10 万行/天，UTC 0 点重置（developers.cloudflare.com/d1/platform/pricing）。
+// 计量：每条语句 D1 都回 meta.rows_read/rows_written，包一层 env.DB 累加，不多发查询。
+// 落盘：settings.d1_usage_v1 一行，每个 Cron 任务结束写一次；用户请求的用量先攒在本 isolate，
+// 满 2 万读/500 写或 10 分钟才顺手写一次（isolate 被回收会丢最多 10 分钟的账，是近似值、偏低不偏高）。
+// 护栏：当天累计达到读或写上限的 70% 时，可选后台活（搜不到补采、搜索自动采网页、二字组回填、
+// 播放检测、网页维护/潮剧扩充）跳过；用户的列表/搜索/详情/订阅永不拦。变量 D1_DAILY_READ_LIMIT /
+// D1_DAILY_WRITE_LIMIT 可改上限（升级付费档时用）。
+const D1_FREE_DAILY_READS = 5000000;
+const D1_FREE_DAILY_WRITES = 100000;
+const D1_GUARD_RATIO = 0.7;
+function d1Limits(env) {
+  return {
+    reads: clampInt(env && env.D1_DAILY_READ_LIMIT, D1_FREE_DAILY_READS, 1000, 1e12),
+    writes: clampInt(env && env.D1_DAILY_WRITE_LIMIT, D1_FREE_DAILY_WRITES, 100, 1e12),
+  };
+}
+function utcDay() { return new Date().toISOString().slice(0, 10); }
+function createD1Meter() { return { reads: 0, writes: 0, queries: 0 }; }
+function meterAdd(meter, meta) {
+  meter.queries++;
+  if (!meta) return;
+  meter.reads += Number(meta.rows_read) || 0;
+  meter.writes += Number(meta.rows_written) || 0;
+}
+// 语句包装：bind/all/run/first/raw 与原生同语义；first 改走 all 拿 meta（D1 的 first 本就不改 SQL、扫的行一样）
+function meterStmt(stmt, meter) {
+  return {
+    __raw: stmt,
+    bind(...args) { return meterStmt(stmt.bind(...args), meter); },
+    async all() { const r = await stmt.all(); meterAdd(meter, r && r.meta); return r; },
+    async run() { const r = await stmt.run(); meterAdd(meter, r && r.meta); return r; },
+    async first(col) {
+      const r = await stmt.all();
+      meterAdd(meter, r && r.meta);
+      const row = r && r.results && r.results.length ? r.results[0] : null;
+      if (!row) return null;
+      if (col === undefined) return row;
+      if (!(col in row)) throw new Error("D1_COLUMN_NOTFOUND: Column not found (" + col + ")");
+      return row[col];
+    },
+    raw(opts) { return stmt.raw(opts); },
+  };
+}
+function meterDb(db, meter) {
+  return {
+    __rawDb: db,
+    prepare(sql) { return meterStmt(db.prepare(sql), meter); },
+    async batch(stmts) {
+      const res = await db.batch(stmts.map((x) => (x && x.__raw) ? x.__raw : x));
+      for (const r of res || []) meterAdd(meter, r && r.meta);
+      return res;
+    },
+    exec(q) { return db.exec(q); },
+  };
+}
+function rawEnvOf(env) { return (env && env.__rawEnv) || env; }
+function meteredEnv(env, meter) {
+  const raw = rawEnvOf(env);
+  if (!raw || !raw.DB) return raw;
+  const e = Object.create(raw);
+  Object.defineProperty(e, "DB", { value: meterDb(raw.DB, meter), enumerable: true });
+  Object.defineProperty(e, "__rawEnv", { value: raw });
+  return e;
+}
+let d1UsageCache = { at: 0, value: null };
+async function getD1Usage(env) {
+  if (d1UsageCache.value && Date.now() - d1UsageCache.at < 60000) return d1UsageCache.value;
+  const raw = rawEnvOf(env);
+  let v = null;
+  try {
+    const row = await raw.DB.prepare("SELECT value FROM settings WHERE key='d1_usage_v1'").first();
+    v = row && row.value ? JSON.parse(row.value) : null;
+  } catch { v = null; }
+  if (!v || v.day !== utcDay()) v = { day: utcDay(), reads: 0, writes: 0, bg_reads: 0, bg_writes: 0 };
+  d1UsageCache = { at: Date.now(), value: v };
+  return v;
+}
+// 一条 UPSERT…RETURNING 完成累加并拿回最新累计（1 读 1 写）；跨天自动从 0 起
+async function flushD1Usage(env, meter, job, background) {
+  if (!meter || (!meter.reads && !meter.writes)) return null;
+  const raw = rawEnvOf(env);
+  if (!raw || !raw.DB) return null;
+  const r = meter.reads, w = meter.writes;
+  meter.reads = 0; meter.writes = 0; meter.queries = 0;
+  const day = utcDay();
+  const br = background ? r : 0, bw = background ? w : 0;
+  const jobKey = String(job || "other").replace(/[^a-z0-9_]/gi, "_");
+  const fresh = JSON.stringify({ day, reads: r, writes: w, bg_reads: br, bg_writes: bw, ["r_" + jobKey]: r, ["w_" + jobKey]: w });
+  try {
+    const row = await raw.DB.prepare(
+      "INSERT INTO settings (key, value, updated_at) VALUES ('d1_usage_v1', ?1, datetime('now')) " +
+      "ON CONFLICT(key) DO UPDATE SET updated_at=datetime('now'), value = CASE WHEN json_valid(settings.value) AND json_extract(settings.value,'$.day') = ?2 THEN json_set(settings.value, " +
+      "'$.reads', COALESCE(json_extract(settings.value,'$.reads'),0) + ?3, " +
+      "'$.writes', COALESCE(json_extract(settings.value,'$.writes'),0) + ?4, " +
+      "'$.bg_reads', COALESCE(json_extract(settings.value,'$.bg_reads'),0) + ?5, " +
+      "'$.bg_writes', COALESCE(json_extract(settings.value,'$.bg_writes'),0) + ?6, " +
+      "?7, COALESCE(json_extract(settings.value, ?7),0) + ?3, " +
+      "?8, COALESCE(json_extract(settings.value, ?8),0) + ?4) ELSE ?1 END RETURNING value"
+    ).bind(fresh, day, r, w, br, bw, "$.r_" + jobKey, "$.w_" + jobKey).first();
+    const v = row && row.value ? JSON.parse(row.value) : null;
+    if (v) d1UsageCache = { at: Date.now(), value: v };
+    return v;
+  } catch (e) {
+    console.error("zxys-collect d1 usage flush failed", e && e.message ? e.message : e);
+    return null;
+  }
+}
+async function d1BudgetExceeded(env) {
+  try {
+    const u = await getD1Usage(env);
+    const lim = d1Limits(rawEnvOf(env));
+    return u.day === utcDay() && (u.reads >= lim.reads * D1_GUARD_RATIO || u.writes >= lim.writes * D1_GUARD_RATIO);
+  } catch { return true; }
+}
+// 后台任务统一入口：guarded=true 的是可选活，超 70% 跳过；都计量，结束时写一次总账
+async function runD1Job(env, name, guarded, fn) {
+  const raw = rawEnvOf(env);
+  if (guarded && await d1BudgetExceeded(raw)) {
+    console.log("zxys-collect d1 guard: skip " + name + " (今日 D1 用量已过 " + Math.round(D1_GUARD_RATIO * 100) + "%)");
+    return { skipped: true, reason: "d1_budget" };
+  }
+  const meter = createD1Meter();
+  try { return await fn(meteredEnv(raw, meter)); }
+  finally { await flushD1Usage(raw, meter, name, true); }
+}
+// 用户请求（含管理操作）的用量：isolate 级攒账，门槛到了顺手落盘
+const userD1Meter = createD1Meter();
+let userD1FlushAt = Date.now();
+function maybeFlushUserD1(env, ctx) {
+  const m = userD1Meter;
+  if (!m.reads && !m.writes) return;
+  if (m.reads < 20000 && m.writes < 500 && Date.now() - userD1FlushAt < 600000) return;
+  userD1FlushAt = Date.now();
+  const p = flushD1Usage(env, m, "user", false).catch(() => {});
+  if (ctx && ctx.waitUntil) ctx.waitUntil(p);
+}
+
+
 // ---------- 直播输出（2026-12-19 Lin 定：订阅里带直播，只要中央和凤凰）----------
 // 上游直播列表地址存 settings.live_upstream_url，后台可改；默认 CCSH（1788 多仓配置里抽出、
 // 实测凤凰中文/资讯与 CCTV-1 流可达）。2026-12-19 Lin 家实测列表能出、点播转圈：
@@ -1545,7 +1684,6 @@ function firstGram(term) {
   return "";
 }
 async function backfillItemGrams(env, chunkItems) {
-  if (new Date().toISOString().slice(0, 10) === '2026-12-28') return; // 2026-12-28 写额度已用约78%，今天暂停回填保额度，明天自动恢复
   try {
     const rows = await env.DB.prepare("SELECT key, value FROM settings WHERE key IN ('item_grams_ready','item_grams_cursor')").all();
     const kv = {};
@@ -2975,7 +3113,7 @@ async function syncCronBatch(env) {
 
 // ---------- 播放源检测：Cron 分批抽查 m3u8 线路（无 m3u8 才查首线），明确失效连续2次标 dead ----------
 // 节奏（2026-12-27 收紧）：每 2 小时一轮 60 条（嫌疑优先复查 20 + 最久没查 40），日 720 条、
-// D1 写 720 行/天（写额度 0.7%）、读走 checked_at 索引约 1440 行/天，7733 条库约 11 天轮一遍、
+// D1 写约 5 千行/天（每条更新连带 check_* 索引约 7 写，2027-01 实测；写额度约 5%）、读走 checked_at 索引约 2 千行/天，7733 条库约 11 天轮一遍、
 // 嫌疑线 2 小时内复查、连续 2 次确认当天标 dead。探活延迟存 check_ms 供详情排序。误杀防护：超时/403/405/5xx
 // 一律不算死（防盗链认 UA/Referer），只有 404/410/域名解析失败记失败，连续2次才 dead。
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
@@ -3962,6 +4100,7 @@ async function autoCollectWebOnSearch(env, ctx, keyword, opts) {
   if (!miss && Date.now() - (autoCollectCache.get(kw) || 0) < 86400000) return; // 同词 24h 内不重复查库/排任务
   autoCollectCache.set(kw, Date.now());
   if (autoCollectCache.size > 200) autoCollectCache.clear();
+  if (await d1BudgetExceeded(env)) return; // D1 护栏：当天用量过 70% 不排可选采集任务（搜索本身照常）
   let sources = [];
   try {
     const res = await env.DB.prepare(
@@ -4008,15 +4147,16 @@ function maybeBackfillMiss(env, ctx, wd, page, q) {
   missBudget.hourCount++; missBudget.dayCount++;
   missBackfillCache.set(kw, Date.now());
   if (missBackfillCache.size > 200) missBackfillCache.clear();
-  const run = (async () => {
-    try { await searchUpstream(env, kw, { deep: true }); } catch {}
+  // D1 护栏：当天用量过 70% 不做深补采（runD1Job 里判断），用量单独记 auto_miss
+  const run = runD1Job(env, "auto_miss", true, async (e) => {
+    try { await searchUpstream(e, kw, { deep: true }); } catch {}
     const variant = coreTitle(kw);
     if (variant && variant !== kw && variant.length >= 2 && !ADULT_BLOCK_RE.test(variant)) {
-      try { await searchUpstream(env, variant, { deep: true }); } catch {}
+      try { await searchUpstream(e, variant, { deep: true }); } catch {}
     }
-    try { await autoCollectWebOnSearch(env, ctx, kw, { miss: true }); } catch {}
+    try { await autoCollectWebOnSearch(e, ctx, kw, { miss: true }); } catch {}
     invalidateListCaches();
-  })();
+  });
   if (ctx && ctx.waitUntil) ctx.waitUntil(run.catch(() => {}));
 }
 
@@ -4079,6 +4219,15 @@ async function handleAdmin(env, req, url, ctx) {
   const method = req.method.toUpperCase();
 
 
+  if (path === "/api/admin/d1-usage" && method === "GET") {
+    // 先把本 isolate 攒的账落盘，再回当天累计（UTC 日）
+    await flushD1Usage(env, userD1Meter, "user", false);
+    d1UsageCache = { at: 0, value: null };
+    const u = await getD1Usage(env);
+    const lim = d1Limits(rawEnvOf(env));
+    return json({ ...u, limits: lim, guard_ratio: D1_GUARD_RATIO, guard_active: u.reads >= lim.reads * D1_GUARD_RATIO || u.writes >= lim.writes * D1_GUARD_RATIO,
+      note: "近似值：用户请求按 isolate 攒账、最多晚 10 分钟入账；以 Cloudflare 后台 D1 指标为准" });
+  }
   if (path === "/api/admin/check-plays" && method === "POST") {
     const b = await readJsonBody(req);
     return json(await runPlayChecks(env, b.limit));
@@ -5412,7 +5561,10 @@ async function handleRequest(req, env, ctx) {
 
 export default {
   async fetch(req, env, ctx) {
-    return handleRequest(req, env, ctx);
+    // D1 计量：本请求（含它排的 waitUntil 后台活）的行读写记到 isolate 账上，门槛到了落盘一次
+    const menv = meteredEnv(env, userD1Meter);
+    try { return await handleRequest(req, menv, ctx); }
+    finally { try { maybeFlushUserD1(env, ctx); } catch {} }
   },
   async scheduled(event, env, ctx) {
     const run = (async () => {
@@ -5421,17 +5573,24 @@ export default {
         // D1 止血（2026-12-19 Lin：没看一集就要打满）：闲时接近零读。
         // 采集+网页维护 6 小时一轮（2026-12-22 Lin 定：D1 日读约25%，加密到约50%），播放检测仍一天一次；其余轮次直接返回不查库。
         const slot = Math.floor((event && event.scheduledTime ? event.scheduledTime : Date.now()) / (30 * 60 * 1000));
-        if (slot % 12 === 0) { await syncCronBatch(env); await runWebMaintenance(env); try { await refreshListCounts(env); } catch {} }
-        if (slot % 4 === 0) await backfillItemGrams(env, 150); // 二字组存量回填：每 2 小时 250 条，写额度内慢慢补完自动切换
-        if (slot % 4 === 2) await runPlayChecks(env, 60); // 每 2 小时查 60 条（与 6 小时采集轮错开），日 720 条
+        // D1 护栏（2027-01）：每个任务计量并写一次当天总账；可选活（维护/回填/检测）当天用量过 70% 跳过，采集同步与计数刷新照跑。
+        if (slot % 12 === 0) {
+          await runD1Job(env, "cron_sync", false, (e) => syncCronBatch(e));
+          await runD1Job(env, "cron_web", true, (e) => runWebMaintenance(e));
+          try { await runD1Job(env, "cron_counts", false, (e) => refreshListCounts(e)); } catch {}
+        }
+        if (slot % 4 === 0) await runD1Job(env, "cron_grams", true, (e) => backfillItemGrams(e, 150)); // 二字组存量回填：每 2 小时 150 条，写额度内慢慢补完自动切换
+        if (slot % 4 === 2) await runD1Job(env, "cron_play", true, (e) => runPlayChecks(e, 60)); // 每 2 小时查 60 条（与 6 小时采集轮错开），日 720 条
         // 直播表预热+探活轮转（2026-12-29 首线慢）：奇数槽是空档，每小时刷一次，
         // 每轮探最旧 12 条线，死线不排首线。origin 从现表代理地址取（主/备用各用各的）。
         if (slot % 2 === 1) {
           try {
-            const row = await env.DB.prepare("SELECT value FROM settings WHERE key='live_cache_v9'").first();
-            const txt = row && row.value ? (JSON.parse(row.value).txt || '') : '';
-            const m = txt.match(/,(https:\/\/[^/,\s]+)\/live\/play\.m3u8/);
-            if (m) await refreshLiveCache(env, m[1]);
+            await runD1Job(env, "cron_live", false, async (e) => {
+              const row = await e.DB.prepare("SELECT value FROM settings WHERE key='live_cache_v9'").first();
+              const txt = row && row.value ? (JSON.parse(row.value).txt || '') : '';
+              const m = txt.match(/,(https:\/\/[^/,\s]+)\/live\/play\.m3u8/);
+              if (m) await refreshLiveCache(e, m[1]);
+            });
           } catch {}
         }
       } catch (e) {

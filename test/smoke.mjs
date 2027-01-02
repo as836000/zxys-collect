@@ -404,5 +404,12 @@ const musicClear = await req("PUT", "/api/admin/music-sources", { auth: "bearer"
 const cfgMusicEmpty = await req("GET", cmsPath("/config.json"));
 check("config music empty array after clear", musicClear.status === 200 && Array.isArray(cfgMusicEmpty.data.music) && cfgMusicEmpty.data.music.length === 0, JSON.stringify(cfgMusicEmpty.data.music));
 
+// D1 用量账（2027-01）：管理接口回当天累计 + 上限 + 护栏状态；未登录 401
+const d1NoAuth = await req("GET", "/api/admin/d1-usage");
+check("d1-usage without auth -> 401", d1NoAuth.status === 401, "got " + d1NoAuth.status);
+const d1u = await req("GET", "/api/admin/d1-usage", { auth: "bearer" });
+check("d1-usage counts today's rows", d1u.status === 200 && /^\d{4}-\d{2}-\d{2}$/.test(d1u.data.day || "") && d1u.data.reads > 0 && d1u.data.writes > 0
+  && d1u.data.limits && d1u.data.limits.reads === 5000000 && d1u.data.limits.writes === 100000 && d1u.data.guard_active === false, JSON.stringify(d1u.data).slice(0, 300));
+
 console.log("SMOKE_RESULT passed=" + passed + " failed=" + failed);
 process.exit(failed ? 1 : 0);
