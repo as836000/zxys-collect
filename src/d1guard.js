@@ -95,12 +95,12 @@ export async function flushD1Usage(env, meter, job, background) {
     const row = await raw.DB.prepare(
       "INSERT INTO settings (key, value, updated_at) VALUES ('d1_usage_v1', ?1, datetime('now')) " +
       "ON CONFLICT(key) DO UPDATE SET updated_at=datetime('now'), value = CASE WHEN json_valid(settings.value) AND json_extract(settings.value,'$.day') = ?2 THEN json_set(settings.value, " +
-      "'$.reads', COALESCE(json_extract(settings.value,'$.reads'),0) + ?3, " +
-      "'$.writes', COALESCE(json_extract(settings.value,'$.writes'),0) + ?4, " +
-      "'$.bg_reads', COALESCE(json_extract(settings.value,'$.bg_reads'),0) + ?5, " +
-      "'$.bg_writes', COALESCE(json_extract(settings.value,'$.bg_writes'),0) + ?6, " +
-      "?7, COALESCE(json_extract(settings.value, ?7),0) + ?3, " +
-      "?8, COALESCE(json_extract(settings.value, ?8),0) + ?4) ELSE ?1 END RETURNING value"
+      "'$.reads', CAST(COALESCE(json_extract(settings.value,'$.reads'),0) + ?3 AS INTEGER), " +
+      "'$.writes', CAST(COALESCE(json_extract(settings.value,'$.writes'),0) + ?4 AS INTEGER), " +
+      "'$.bg_reads', CAST(COALESCE(json_extract(settings.value,'$.bg_reads'),0) + ?5 AS INTEGER), " +
+      "'$.bg_writes', CAST(COALESCE(json_extract(settings.value,'$.bg_writes'),0) + ?6 AS INTEGER), " +
+      "?7, CAST(COALESCE(json_extract(settings.value, ?7),0) + ?3 AS INTEGER), " +
+      "?8, CAST(COALESCE(json_extract(settings.value, ?8),0) + ?4 AS INTEGER)) ELSE ?1 END RETURNING value"
     ).bind(fresh, day, r, w, br, bw, "$.r_" + jobKey, "$.w_" + jobKey).first();
     const v = row && row.value ? JSON.parse(row.value) : null;
     if (v) d1UsageCache = { at: Date.now(), value: v };
